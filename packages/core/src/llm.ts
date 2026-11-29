@@ -5,11 +5,26 @@ export class LlmError extends Error {
   }
 }
 
+export interface LlmImage {
+  mediaType: "image/png" | "image/jpeg";
+  /** Base64 without a data: prefix. */
+  base64: string;
+}
+
+export interface LlmUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
 export interface LlmRequest {
   system: string;
   user: string;
   model: string;
   maxTokens: number;
+  /** Shown to the model before the text. */
+  images?: LlmImage[];
+  /** Called with the token counts the provider reports, so cost can be tracked. */
+  onUsage?: (usage: LlmUsage) => void;
 }
 
 /** The only thing the harness needs from a model: text in, text out. */
@@ -22,6 +37,14 @@ export interface AnthropicClientOptions {
   baseUrl?: string;
   /** Injected in tests. */
   fetchImpl?: typeof fetch;
+}
+
+function content(request: LlmRequest): string | object[] {
+  if (!request.images?.length) return request.user;
+  return [
+    ...request.images.map((image) => ({ type: "image", source: { type: "base64", media_type: image.mediaType, data: image.base64 } })),
+    { type: "text", text: request.user },
+  ];
 }
 
 /** Minimal client for the Anthropic Messages API. The API key is never logged or included in errors. */
@@ -48,7 +71,7 @@ export class AnthropicClient implements LlmClient {
         model: request.model,
         max_tokens: request.maxTokens,
         system: request.system,
-        messages: [{ role: "user", content: request.user }],
+        messages: [{ role: "user", content: content(request) }],
       }),
     });
 
@@ -63,7 +86,16 @@ export class AnthropicClient implements LlmClient {
       throw new LlmError(`Model request failed with HTTP ${response.status}${detail}`);
     }
 
-    const data = (await response.json()) as { content?: { type: string; text?: string }[] };
+    const data = (await response.json()) as {
+      content?: { type: string; text?: string }[];
+      usage?: { input_tokens?: number; output_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };
+    };
+    if (data.usage && request.onUsage) {
+      request.onUsage({
+        inputTokens: (data.usage.input_tokens ?? 0) + (data.usage.cache_creation_input_tokens ?? 0) + (data.usage.cache_read_input_tokens ?? 0),
+        outputTokens: data.usage.output_tokens ?? 0,
+      });
+    }
     const text = (data.content ?? [])
       .filter((block) => block.type === "text")
       .map((block) => block.text ?? "")

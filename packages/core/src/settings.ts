@@ -38,6 +38,8 @@ export const partialSettingsSchema = z
     ci: z.string().min(1),
     /** Installed browser to drive: "msedge", "chrome", or "chromium" for a Playwright-managed one. */
     browserChannel: z.string().min(1),
+    /** Price per million tokens, for models not in the built-in table. Used to enforce costCapUsd. */
+    modelPrices: z.record(z.string(), z.object({ inputPerMTokUsd: z.number().nonnegative(), outputPerMTokUsd: z.number().nonnegative() })),
   })
   .partial()
   .strict();
@@ -54,6 +56,7 @@ export interface Settings {
   previewUrl?: string;
   ci?: string;
   browserChannel?: string;
+  modelPrices?: Record<string, { inputPerMTokUsd: number; outputPerMTokUsd: number }>;
 }
 
 export const DEFAULT_VIEWPORTS: Viewport[] = [
@@ -113,7 +116,7 @@ export function resolveSettings(layers: SettingsLayer[]): ResolvedSettings {
   };
 
   const provenance = {} as Record<SettingKey, string>;
-  const keys: SettingKey[] = ["mode", "maxIterations", "effort", "model", "costCapUsd", "viewports", "previewUrl", "ci", "browserChannel"];
+  const keys: SettingKey[] = ["mode", "maxIterations", "effort", "model", "costCapUsd", "viewports", "previewUrl", "ci", "browserChannel", "modelPrices"];
   for (const key of keys) {
     provenance[key] =
       explicitSource[key] ??

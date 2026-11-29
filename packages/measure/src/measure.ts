@@ -24,12 +24,25 @@ export interface MeasureOptions {
   timeoutMs?: number;
   /** Save a full-page screenshot per screen and viewport here. */
   screenshotDir?: string;
+  /** Also return a compressed screenshot per screen and viewport, for rating by a model. */
+  captureForRating?: boolean;
 }
+
+export interface RatingShot {
+  screen: string;
+  viewport: string;
+  mediaType: "image/jpeg";
+  base64: string;
+}
+
+/** Tall pages are cut here so a rating image stays within model image limits. */
+const MAX_RATING_SHOT_HEIGHT = 3000;
 
 export interface MeasureResult {
   findings: Finding[];
   /** e.g. "home@phone" */
   measured: string[];
+  shots: RatingShot[];
 }
 
 /** Viewports narrower than this are treated as touch devices. */
@@ -58,6 +71,7 @@ export async function measureScreens(options: MeasureOptions): Promise<MeasureRe
   const browser = await launchBrowser(options.channel);
   const findings: Finding[] = [];
   const measured: string[] = [];
+  const shots: RatingShot[] = [];
 
   try {
     if (options.screenshotDir) await mkdir(options.screenshotDir, { recursive: true });
@@ -117,6 +131,16 @@ export async function measureScreens(options: MeasureOptions): Promise<MeasureRe
           if (options.screenshotDir) {
             await page.screenshot({ path: path.join(options.screenshotDir, `${screen.id}-${viewport.name}.png`), fullPage: true });
           }
+          if (options.captureForRating) {
+            const height = await page.evaluate(() => document.documentElement.scrollHeight);
+            const buffer = await page.screenshot({
+              type: "jpeg",
+              quality: 80,
+              fullPage: true,
+              clip: { x: 0, y: 0, width: viewport.width, height: Math.max(1, Math.min(height, MAX_RATING_SHOT_HEIGHT)) },
+            });
+            shots.push({ ...tag, mediaType: "image/jpeg", base64: buffer.toString("base64") });
+          }
           measured.push(`${screen.id}@${viewport.name}`);
         } finally {
           await context.close();
@@ -126,5 +150,5 @@ export async function measureScreens(options: MeasureOptions): Promise<MeasureRe
   } finally {
     await browser.close();
   }
-  return { findings, measured };
+  return { findings, measured, shots };
 }

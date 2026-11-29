@@ -80,6 +80,17 @@ describe("measureScreens", () => {
     expect(axe?.severity).toBe("error");
   }, 60_000);
 
+  it("returns a real JPEG per screen and viewport when asked for rating shots, and none otherwise", async () => {
+    const asked = await measureScreens({ baseUrl: base, screens: [{ id: "good", route: "/good" }], viewports, thresholds, captureForRating: true });
+    expect(asked.shots.map((s) => `${s.screen}@${s.viewport}`)).toEqual(["good@desktop", "good@phone"]);
+    for (const shot of asked.shots) {
+      const bytes = Buffer.from(shot.base64, "base64");
+      expect([bytes[0], bytes[1], bytes[2]]).toEqual([0xff, 0xd8, 0xff]);
+    }
+    const notAsked = await measureScreens({ baseUrl: base, screens: [{ id: "good", route: "/good" }], viewports: viewports.slice(0, 1), thresholds });
+    expect(notAsked.shots).toEqual([]);
+  }, 60_000);
+
   it("reports an unreachable page as a MeasureError, not a finding", async () => {
     await expect(
       measureScreens({ baseUrl: base, screens: [{ id: "missing", route: "/nope" }], viewports: viewports.slice(0, 1), thresholds }),

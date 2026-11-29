@@ -2,7 +2,7 @@
 
 An open-source harness that keeps UI built with AI tools within a design standard **you** set. Licensed under MIT.
 
-> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`) and M2 (`dqh check`: measured checks on a preview build and on added code) are in place. Scoring and the PR gate comment are not built yet.
+> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`), M2 (`dqh check`: measured checks) and M3 (`dqh review`: model ratings, overrides, cost cap, PR comment) are in place. Analytics, the self-check loop and calibration tooling are not built yet.
 
 ## Idea
 
@@ -49,6 +49,31 @@ dqh check --url https://preview.example.com --base origin/main
 - **Neutral:** if the browser can't start, a page can't be loaded, or the git diff fails, the result is neutral (exit code 3), never a block. A blocking finding from a part that did complete still fails.
 - **Exit codes:** 0 pass, 1 blocking findings or invalid input, 3 neutral.
 
+## Review a build (`dqh review`)
+
+`dqh review` runs everything `check` runs, then adds model ratings and can post the result to the pull request.
+
+```
+export ANTHROPIC_API_KEY=...
+dqh review --url https://preview.example.com --base origin/main --comment
+```
+
+- **Ratings:** for each screen and viewport, a model sees a screenshot plus your design system's tone and rules and gives whole-number 1-5 ratings with a short reason for each of five judgement dimensions: visual hierarchy, consistency with the design system, spacing and alignment, clarity of content, fit with the intended tone. It is told not to estimate anything code measures. **Code computes every total** (0-100, weighted); any total a model supplies is discarded. Tall pages are cut at 3000px for the screenshot.
+- **Ratings never block.** They are shown as advisory and cannot change the exit code. Only the measured findings from `check` can.
+- **Cost cap:** `costCapUsd` is enforced. Before each call the worst case (estimated input plus the full output allowance) must fit under the cap, otherwise the remaining screens are skipped and the report says so. Real token usage is recorded after each call. Built-in prices cover the current Claude models; for any other model add `modelPrices` to settings, because an unpriced model is not run rather than guessed. Prices change, so check them.
+- **Skipped, not zero:** a screen the model could not rate, or that was skipped by the cap, is listed as not rated and left out of the averages.
+- **Overrides:** `dqh.overrides.json` waives a specific finding. Every entry needs a rule and a reason of at least 10 characters, can be narrowed by `screen`, `viewport`, `selector` or `file`, and can have an `expires` date (YYYY-MM-DD). Waived findings still appear in the report with their reason, expired ones stop applying, and overrides that match nothing are flagged for removal.
+- **PR comment:** `--comment` posts one comment and updates it in place on later runs (it finds its own hidden marker). It needs `GITHUB_TOKEN` and a pull request: in GitHub Actions the repository and number are read from the environment, otherwise pass `--repo` and `--pr`. Posting is best effort: a failure prints a warning and never changes the result.
+- **Privacy:** screenshots of your preview and your design system's tone and rules are sent to the Anthropic API when ratings are on. Use `--no-ratings` to keep everything local.
+
+```json
+{
+  "overrides": [
+    { "rule": "contrast", "screen": "home", "selector": "#caption", "reason": "Decorative caption, agreed with design", "expires": "2027-03-31" }
+  ]
+}
+```
+
 Contrast pairs checked by default use these token names: `text`, `mutedText`, `primaryText`, `primary`, `background`, `surface`, `danger`. Override with `contrastPairs` in `system.json`.
 
 ## Settings
@@ -63,12 +88,13 @@ Layered, lowest to highest priority: `~/.dqh/settings.json`, `dqh.config.json` i
 | `model` | `--model` | `DQH_MODEL` | model used for ratings |
 | `costCapUsd` | `--cost-cap` | `DQH_COST_CAP_USD` | hard stop per run |
 | `previewUrl` | `--preview-url` | `DQH_PREVIEW_URL` | any host works |
+| `modelPrices` | (file only) | (file only) | `{ "model-id": { "inputPerMTokUsd": 1, "outputPerMTokUsd": 5 } }` for models not in the built-in price table |
 
 The mode presets are placeholders to calibrate against real runs.
 
 ## Roadmap
 
-M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer and PR gate, M4 analytics, M5 optional capped self-check loop, M6 calibration tooling. Web only for v1.
+M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer, overrides, cost cap and PR comment (done), M4 analytics, M5 optional capped self-check loop, M6 calibration tooling. Web only for v1.
 
 ## Licence
 

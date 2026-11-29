@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { loadDesignSystem, starterDesignSystem, writeDesignSystem } from "@dqh/core";
+import { loadDesignSystem, starterDesignSystem, writeDesignSystem, type LlmClient } from "@dqh/core";
 import { run } from "./program.js";
 
 async function invoke(argv: string[], cwd?: string, env: Record<string, string> = {}) {
@@ -236,10 +236,175 @@ describe("dqh check", () => {
   });
 });
 
-describe("unfinished commands", () => {
-  it.each(["review"])("%s exits with 2 and says it is not implemented", async (name) => {
-    const { code, err } = await invoke([name]);
-    expect(code).toBe(2);
-    expect(err).toContain("not implemented yet");
+describe("dqh review", () => {
+  let server: Server;
+  let base: string;
+  const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>T</title>`;
+  const pages: Record<string, string> = {
+    "/good": `<!doctype html><html lang="en"><head>${head}</head><body style="margin:0;color:#111827;background:#fff"><main><h1>Hi</h1><button style="min-width:44px;min-height:44px">Go</button></main></body></html>`,
+    "/bad": `<!doctype html><html lang="en"><head>${head}</head><body style="margin:0;background:#fff"><main><h1>Hi</h1><p id="faint" style="color:#cccccc">faint text</p></main></body></html>`,
+  };
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      const html = pages[req.url ?? ""];
+      if (!html) return void res.writeHead(404).end();
+      res.writeHead(200, { "content-type": "text/html" }).end(html);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  async function project(route: string): Promise<string> {
+    const dir = await mkdtemp(path.join(tmpdir(), "dqh-review-"));
+    await writeDesignSystem(path.join(dir, "design-system"), starterDesignSystem({ name: "T" }), {
+      screens: { screens: [{ id: "page", route }] },
+      preview: false,
+    });
+    return dir;
+  }
+
+  const ratingsReply = (score: number) =>
+    JSON.stringify({
+      ratings: Object.fromEntries(["hierarchy", "consistency", "spacing", "clarity", "tone"].map((id) => [id, { score, reason: "looks so" }])),
+    });
+
+  async function review(dir: string, argv: string[], opts: { llm?: LlmClient; env?: Record<string, string>; fetchImpl?: typeof fetch; today?: string } = {}) {
+    let out = "";
+    let err = "";
+    const code = await run(["review", ...argv], {
+      out: (t) => (out += t),
+      err: (t) => (err += t),
+      cwd: dir,
+      env: opts.env ?? {},
+      home: dir,
+      llm: opts.llm,
+      fetchImpl: opts.fetchImpl,
+      today: opts.today,
+    });
+    return { code, out, err };
+  }
+
+  it("skips ratings, says why, and still reports the measured result when there is no model", async () => {
+    const dir = await project("/good");
+    const { code, out } = await review(dir, ["--url", base]);
+    expect(code).toBe(0);
+    expect(out).toContain("Design check: Pass");
+    expect(out).toContain("Ratings skipped: no model available");
+  }, 90_000);
+
+  it("adds advisory ratings and a cost line, with totals computed by code", async () => {
+    const dir = await project("/good");
+    const llm: LlmClient = { complete: async () => ratingsReply(5) };
+    const { code, out } = await review(dir, ["--url", base, "--json"], { llm });
+    expect(code).toBe(0);
+    const report = JSON.parse(out);
+    expect(report.ratings.average).toBe(100);
+    expect(report.ratings.screens).toHaveLength(2);
+    expect(report.cost.spentUsd).toBeGreaterThan(0);
+    expect(report.cost.capUsd).toBe(1);
+  }, 90_000);
+
+  it("low ratings never block a page that measures clean", async () => {
+    const dir = await project("/good");
+    const { code, out } = await review(dir, ["--url", base], { llm: { complete: async () => ratingsReply(1) } });
+    expect(code).toBe(0);
+    expect(out).toContain("advisory, never block");
+  }, 90_000);
+
+  it("skips unratable screens instead of failing, and notes it", async () => {
+    const dir = await project("/good");
+    const { code, out } = await review(dir, ["--url", base], { llm: { complete: async () => "garbage" } });
+    expect(code).toBe(0);
+    expect(out).toContain("not rated");
+  }, 90_000);
+
+  it("stops spending at the cost cap", async () => {
+    const dir = await project("/good");
+    const { code, out } = await review(dir, ["--url", base, "--cost-cap", "0.000001"], { llm: { complete: async () => ratingsReply(4) } });
+    expect(code).toBe(0);
+    expect(out).toContain("cost cap");
+    expect(out).toContain("not rated");
+  }, 90_000);
+
+  it("--no-ratings never calls the model", async () => {
+    const dir = await project("/good");
+    let calls = 0;
+    const { code } = await review(dir, ["--url", base, "--no-ratings"], { llm: { complete: async () => (calls++, ratingsReply(4)) } });
+    expect(code).toBe(0);
+    expect(calls).toBe(0);
+  }, 90_000);
+
+  it("an override with a reason waives a blocking finding, and the waiver is shown", async () => {
+    const dir = await project("/bad");
+    const before = await review(dir, ["--url", base, "--no-ratings"]);
+    expect(before.code).toBe(1);
+
+    await writeFile(
+      path.join(dir, "dqh.overrides.json"),
+      JSON.stringify({ overrides: [{ rule: "contrast", selector: "#faint", reason: "Decorative caption, agreed with design" }] }),
+    );
+    const after = await review(dir, ["--url", base, "--no-ratings"]);
+    expect(after.code).toBe(0);
+    expect(after.out).toContain("Waived by override");
+    expect(after.out).toContain("Decorative caption, agreed with design");
+  }, 90_000);
+
+  it("rejects an override without a real reason", async () => {
+    const dir = await project("/good");
+    await writeFile(path.join(dir, "dqh.overrides.json"), JSON.stringify({ overrides: [{ rule: "contrast", reason: "ok" }] }));
+    const { code, err } = await review(dir, ["--url", base, "--no-ratings"]);
+    expect(code).toBe(1);
+    expect(err).toContain("reason");
+  }, 90_000);
+
+  it("ignores an expired override and says so", async () => {
+    const dir = await project("/bad");
+    await writeFile(
+      path.join(dir, "dqh.overrides.json"),
+      JSON.stringify({ overrides: [{ rule: "contrast", reason: "Temporary, until the redesign", expires: "2026-01-01" }] }),
+    );
+    const { code, out } = await review(dir, ["--url", base, "--no-ratings"], { today: "2026-11-29" });
+    expect(code).toBe(1);
+    expect(out).toContain("expired on 2026-01-01");
+  }, 90_000);
+
+  describe("--comment", () => {
+    const env = { GITHUB_TOKEN: "tok", GITHUB_REPOSITORY: "o/r" };
+    const github = (opts: { failPost?: boolean } = {}) => {
+      const calls: { method: string; url: string; body?: string }[] = [];
+      const fetchImpl = (async (url: string, init: RequestInit) => {
+        const method = init.method ?? "GET";
+        calls.push({ method, url, body: init.body as string | undefined });
+        if (method === "GET") return new Response("[]", { status: 200 });
+        if (opts.failPost) return new Response("{}", { status: 500 });
+        return new Response(JSON.stringify({ html_url: "https://github.com/o/r/pull/9#c1" }), { status: 201 });
+      }) as unknown as typeof fetch;
+      return { calls, fetchImpl };
+    };
+
+    it("posts the report to the pull request", async () => {
+      const dir = await project("/good");
+      const { calls, fetchImpl } = github();
+      const { code, out } = await review(dir, ["--url", base, "--no-ratings", "--comment", "--pr", "9"], { env, fetchImpl });
+      expect(code).toBe(0);
+      expect(out).toContain("Comment created on o/r#9");
+      expect(JSON.parse(calls.find((c) => c.method === "POST")!.body!).body).toContain("Design check: Pass");
+    }, 90_000);
+
+    it("a failed post is a warning and never changes the result", async () => {
+      const dir = await project("/good");
+      const { fetchImpl } = github({ failPost: true });
+      const { code, err } = await review(dir, ["--url", base, "--no-ratings", "--comment", "--pr", "9"], { env, fetchImpl });
+      expect(code).toBe(0);
+      expect(err).toContain("could not post the PR comment");
+    }, 90_000);
+
+    it("warns, rather than failing, when there is no token", async () => {
+      const dir = await project("/good");
+      const { code, err } = await review(dir, ["--url", base, "--no-ratings", "--comment", "--pr", "9"], { env: {} });
+      expect(code).toBe(0);
+      expect(err).toContain("GITHUB_TOKEN");
+    }, 90_000);
   });
 });

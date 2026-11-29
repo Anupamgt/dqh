@@ -3,10 +3,21 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Command, CommanderError } from "commander";
-import { MeasureError, measureScreens } from "@dqh/measure";
+import { MeasureError, measureScreens, type RatingShot } from "@dqh/measure";
 import {
   analyzeCoverage,
+  applyOverrides,
   buildReport,
+  CostMeter,
+  GithubError,
+  loadOverrides,
+  rateScreens,
+  resolvePrTarget,
+  upsertPrComment,
+  type DesignSystem,
+  type Report,
+  type RatingSummary,
+  type ResolvedSettings,
   formatReport,
   parseAddedLines,
   type CoverageSummary,
@@ -40,6 +51,10 @@ export interface Io {
   ask?: (question: string) => Promise<string>;
   /** Replaces the default model client (used by tests). */
   llm?: LlmClient;
+  /** Replaces the GitHub fetch (used by tests). */
+  fetchImpl?: typeof fetch;
+  /** YYYY-MM-DD used to expire overrides (used by tests). */
+  today?: string;
 }
 
 interface InitFlags extends SettingFlags {
@@ -104,12 +119,27 @@ interface CheckFlags extends SettingFlags {
   out?: string;
   screenshots?: string;
   browser?: string;
+  overrides: string;
   json?: boolean;
 }
 
-const NOT_YET: Record<string, string> = {
-  review: "M3 (scoring, report and PR gate)",
-};
+interface ReviewFlags extends CheckFlags {
+  /** commander sets this to false for --no-ratings */
+  ratings: boolean;
+  comment?: boolean;
+  pr?: string;
+  repo?: string;
+}
+
+interface Gathered {
+  settings: ResolvedSettings["settings"];
+  ds: DesignSystem;
+  findings: Finding[];
+  measured: string[];
+  neutral: string[];
+  coverage?: CoverageSummary;
+  shots: RatingShot[];
+}
 
 /** Build and run the CLI. Returns the process exit code. */
 export async function run(argv: string[], io: Io): Promise<number> {
@@ -217,87 +247,164 @@ export async function run(argv: string[], io: Io): Promise<number> {
       if (!llm) io.out("To change the design, edit the files or re-run with --primary <hex> --force. Steering with a model needs ANTHROPIC_API_KEY.\n");
     });
 
-  addSettingFlags(program.command("check").description("Measure a preview build and added code against the design system"))
-    .option("--url <url>", "preview build to measure (or set previewUrl)")
-    .option("--design-system <dir>", "design-system directory", "design-system")
-    .option("--base <ref>", "git ref to diff against for design-system coverage of added code")
-    .option("--out <file>", "also write the report as JSON")
-    .option("--screenshots <dir>", "save full-page screenshots here")
-    .option("--browser <channel>", "msedge, chrome or chromium")
-    .option("--json", "print JSON instead of text")
-    .action(async (flags: CheckFlags) => {
-      const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home, flags: flagsToSettings(flags) });
-      const ds = await loadDesignSystem(path.resolve(io.cwd, flags.designSystem));
-      const url = flags.url ?? settings.previewUrl;
-      if (!url && !flags.base) {
-        throw new ConfigError("nothing to check: give --url (or set previewUrl) and/or --base <git ref>");
-      }
-      if (flags.base && !ds.components) {
-        throw new ConfigError(`${path.join(flags.designSystem, "components.json")}: needed to measure design-system coverage with --base`);
-      }
+  const addCheckFlags = (command: Command): Command =>
+    addSettingFlags(command)
+      .option("--url <url>", "preview build to measure (or set previewUrl)")
+      .option("--design-system <dir>", "design-system directory", "design-system")
+      .option("--base <ref>", "git ref to diff against for design-system coverage of added code")
+      .option("--overrides <file>", "file of reviewed waivers, each with a reason", "dqh.overrides.json")
+      .option("--out <file>", "also write the report as JSON")
+      .option("--screenshots <dir>", "save full-page screenshots here")
+      .option("--browser <channel>", "msedge, chrome or chromium")
+      .option("--json", "print JSON instead of text");
 
-      const findings: Finding[] = [];
-      const measured: string[] = [];
-      const neutral: string[] = [];
-      let coverage: CoverageSummary | undefined;
+  /** Everything both `check` and `review` need: measure, diff, and keep track of what could not complete. */
+  const gather = async (flags: CheckFlags, captureForRating: boolean): Promise<Gathered> => {
+    const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home, flags: flagsToSettings(flags) });
+    const ds = await loadDesignSystem(path.resolve(io.cwd, flags.designSystem));
+    const url = flags.url ?? settings.previewUrl;
+    if (!url && !flags.base) {
+      throw new ConfigError("nothing to check: give --url (or set previewUrl) and/or --base <git ref>");
+    }
+    if (flags.base && !ds.components) {
+      throw new ConfigError(`${path.join(flags.designSystem, "components.json")}: needed to measure design-system coverage with --base`);
+    }
 
-      if (flags.base) {
-        try {
-          const { stdout } = await execFileAsync("git", ["diff", "-U0", "-w", "--no-color", "--no-ext-diff", `${flags.base}...HEAD`], {
-            cwd: io.cwd,
-            maxBuffer: 64 * 1024 * 1024,
-          });
-          const added = parseAddedLines(stdout);
-          const files = [];
-          for (const file of added.keys()) {
-            try {
-              files.push({ path: file, text: await readFile(path.join(io.cwd, file), "utf8") });
-            } catch {
-              // file was deleted or is unreadable; nothing was added there
-            }
+    const findings: Finding[] = [];
+    const measured: string[] = [];
+    const neutral: string[] = [];
+    const shots: RatingShot[] = [];
+    let coverage: CoverageSummary | undefined;
+
+    if (flags.base) {
+      try {
+        const { stdout } = await execFileAsync("git", ["diff", "-U0", "-w", "--no-color", "--no-ext-diff", `${flags.base}...HEAD`], {
+          cwd: io.cwd,
+          maxBuffer: 64 * 1024 * 1024,
+        });
+        const added = parseAddedLines(stdout);
+        const files = [];
+        for (const file of added.keys()) {
+          try {
+            files.push({ path: file, text: await readFile(path.join(io.cwd, file), "utf8") });
+          } catch {
+            // file was deleted or is unreadable; nothing was added there
           }
-          const result = analyzeCoverage({ files, added, components: ds.components!, threshold: ds.system.thresholds.systemCoverage });
-          coverage = result.summary;
-          findings.push(...result.findings);
-        } catch (error) {
-          neutral.push(`Could not read the git diff against ${flags.base}: ${(error as Error).message.split("\n")[0]}`);
         }
+        const result = analyzeCoverage({ files, added, components: ds.components!, threshold: ds.system.thresholds.systemCoverage });
+        coverage = result.summary;
+        findings.push(...result.findings);
+      } catch (error) {
+        neutral.push(`Could not read the git diff against ${flags.base}: ${(error as Error).message.split("\n")[0]}`);
       }
+    }
 
-      if (url) {
-        try {
-          const screens = ds.screens?.screens.length ? ds.screens.screens : [{ id: "page", route: "/" }];
-          const result = await measureScreens({
-            baseUrl: url,
-            screens,
-            viewports: settings.viewports,
-            thresholds: ds.system.thresholds,
-            channel: flags.browser ?? settings.browserChannel,
-            screenshotDir: flags.screenshots ? path.resolve(io.cwd, flags.screenshots) : undefined,
-          });
-          findings.push(...result.findings);
-          measured.push(...result.measured);
-        } catch (error) {
-          if (!(error instanceof MeasureError)) throw error;
-          neutral.push(error.message);
-        }
+    if (url) {
+      try {
+        const screens = ds.screens?.screens.length ? ds.screens.screens : [{ id: "page", route: "/" }];
+        const result = await measureScreens({
+          baseUrl: url,
+          screens,
+          viewports: settings.viewports,
+          thresholds: ds.system.thresholds,
+          channel: flags.browser ?? settings.browserChannel,
+          screenshotDir: flags.screenshots ? path.resolve(io.cwd, flags.screenshots) : undefined,
+          captureForRating,
+        });
+        findings.push(...result.findings);
+        measured.push(...result.measured);
+        shots.push(...result.shots);
+      } catch (error) {
+        if (!(error instanceof MeasureError)) throw error;
+        neutral.push(error.message);
       }
+    }
+    return { settings, ds, findings, measured, neutral, coverage, shots };
+  };
 
-      const report = buildReport({ findings, coverage, measured, neutralReason: neutral.length ? neutral.join(" ") : undefined });
-      if (flags.out) await writeFile(path.resolve(io.cwd, flags.out), JSON.stringify(report, null, 2) + "\n", "utf8");
-      io.out(flags.json ? JSON.stringify(report, null, 2) + "\n" : formatReport(report));
-      exitCode = report.status === "fail" ? 1 : report.status === "neutral" ? EXIT_NEUTRAL : 0;
+  /** Apply reviewed waivers, build the report and set the exit code. Ratings and cost never affect the status. */
+  const finish = async (
+    flags: CheckFlags,
+    g: Gathered,
+    extra: { ratings?: RatingSummary; ratingsNote?: string; cost?: { spentUsd: number; capUsd: number } } = {},
+  ): Promise<Report> => {
+    const overrides = await loadOverrides(path.resolve(io.cwd, flags.overrides));
+    const today = io.today ?? new Date().toISOString().slice(0, 10);
+    const applied = applyOverrides(g.findings, overrides, today);
+    const notes = [
+      ...applied.expired.map((o) => `override for ${o.rule} expired on ${o.expires} and no longer applies`),
+      ...applied.unused.map((o) => `override for ${o.rule} matched nothing (${o.reason}); consider removing it`),
+    ];
+    const report = buildReport({
+      findings: applied.active,
+      waived: applied.waived,
+      notes,
+      coverage: g.coverage,
+      measured: g.measured,
+      neutralReason: g.neutral.length ? g.neutral.join(" ") : undefined,
+      ...extra,
     });
+    if (flags.out) await writeFile(path.resolve(io.cwd, flags.out), JSON.stringify(report, null, 2) + "\n", "utf8");
+    io.out(flags.json ? JSON.stringify(report, null, 2) + "\n" : formatReport(report));
+    exitCode = report.status === "fail" ? 1 : report.status === "neutral" ? EXIT_NEUTRAL : 0;
+    return report;
+  };
 
-  for (const [name, milestone] of Object.entries(NOT_YET)) {
-    program
-      .command(name)
-      .description(`Not implemented yet, planned for ${milestone}`)
-      .action(() => {
-        io.err(`dqh ${name} is not implemented yet. Planned for ${milestone}.\n`);
-        exitCode = 2;
-      });
-  }
+  addCheckFlags(program.command("check").description("Measure a preview build and added code against the design system (no model, no cost)")).action(
+    async (flags: CheckFlags) => {
+      await finish(flags, await gather(flags, false));
+    },
+  );
+
+  addCheckFlags(program.command("review").description("Run the check, then have a model rate what judgement is needed, and optionally comment on the PR"))
+    .option("--no-ratings", "skip the model ratings (same as check)")
+    .option("--comment", "post or update one comment on the pull request (needs GITHUB_TOKEN)")
+    .option("--pr <number>", "pull request number (default: from GitHub Actions)")
+    .option("--repo <owner/name>", "repository (default: GITHUB_REPOSITORY)")
+    .action(async (flags: ReviewFlags) => {
+      const apiKey = io.env["ANTHROPIC_API_KEY"];
+      const llm: LlmClient | undefined = flags.ratings ? (io.llm ?? (apiKey ? new AnthropicClient({ apiKey }) : undefined)) : undefined;
+      const g = await gather(flags, llm !== undefined);
+
+      let ratings: RatingSummary | undefined;
+      let ratingsNote: string | undefined;
+      let cost: { spentUsd: number; capUsd: number } | undefined;
+      if (!flags.ratings) {
+        ratingsNote = undefined;
+      } else if (!llm) {
+        ratingsNote = "Ratings skipped: no model available (set ANTHROPIC_API_KEY). The measured checks above are unaffected.";
+      } else if (g.shots.length === 0) {
+        ratingsNote = "Ratings skipped: no screens were captured (give --url, or the page could not be loaded).";
+      } else {
+        const meter = new CostMeter(llm, g.settings.costCapUsd, g.settings.modelPrices);
+        ratings = await rateScreens({
+          llm: meter,
+          model: g.settings.model,
+          shots: g.shots.map((s) => ({ screen: s.screen, viewport: s.viewport, image: { mediaType: s.mediaType, base64: s.base64 } })),
+          context: { name: g.ds.system.name, tone: g.ds.system.tone, rules: g.ds.rules },
+        });
+        cost = { spentUsd: meter.spentUsd, capUsd: meter.cap };
+        if (ratings.skipped.length) {
+          ratingsNote = `${ratings.skipped.length} screen view${ratings.skipped.length === 1 ? " was" : "s were"} not rated. Ratings are advisory and the result above does not depend on them.`;
+        }
+      }
+
+      const report = await finish(flags, g, { ratings, ratingsNote, cost });
+
+      if (flags.comment) {
+        // Posting is best effort: failing to comment must never turn a pass into a block.
+        try {
+          const token = io.env["GITHUB_TOKEN"];
+          if (!token) throw new GithubError("GITHUB_TOKEN is not set");
+          const target = await resolvePrTarget({ repo: flags.repo, pr: flags.pr, env: io.env });
+          const result = await upsertPrComment({ target, token, body: formatReport(report), fetchImpl: io.fetchImpl });
+          io.out(`Comment ${result.action} on ${target.repo}#${target.pr}${result.url ? `: ${result.url}` : ""}\n`);
+        } catch (error) {
+          if (!(error instanceof GithubError)) throw error;
+          io.err(`warning: could not post the PR comment: ${error.message}\n`);
+        }
+      }
+    });
 
   try {
     await program.parseAsync(argv, { from: "user" });
