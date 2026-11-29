@@ -1,0 +1,10 @@
+{
+  "name": "Example",
+  "version": "0.1.0",
+  "tone": "Plain, friendly, sentence case. Say what happened and what to do next.",
+  "thresholds": {
+    "systemCoverage": 0.9,
+    "minContrast": 4.5,
+    "minTapTargetPx": 44
+  }
+}

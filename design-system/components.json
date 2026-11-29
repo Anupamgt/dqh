@@ -1,0 +1,7 @@
+{
+  "components": {
+    "Button": { "import": "@/components/ui/button", "replaces": ["button"], "description": "All clickable actions." },
+    "Input": { "import": "@/components/ui/input", "replaces": ["input", "textarea"] },
+    "Table": { "import": "@/components/ui/table", "replaces": ["table"] }
+  }
+}
