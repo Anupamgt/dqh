@@ -2,7 +2,7 @@
 
 An open-source harness that keeps UI built with AI tools within a design standard **you** set. Licensed under MIT.
 
-> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`), M2 (`dqh check`: measured checks) and M3 (`dqh review`: model ratings, overrides, cost cap, PR comment) are in place. Analytics, the self-check loop and calibration tooling are not built yet.
+> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`), M2 (`dqh check`: measured checks) M3 (`dqh review`: model ratings, overrides, cost cap, PR comment) and M4 (`dqh analytics`: usage per screen, ranked beside design scores) are in place. The self-check loop and calibration tooling are not built yet.
 
 ## Idea
 
@@ -74,6 +74,25 @@ dqh review --url https://preview.example.com --base origin/main --comment
 }
 ```
 
+## Usage beside design (`dqh analytics`)
+
+Which screens lose people, and do they look worse? `dqh analytics` reads per-screen usage, ranks screens by users lost along your flows, and puts each screen's design score beside it.
+
+```
+export GOOGLE_ACCESS_TOKEN=$(gcloud auth print-access-token)
+dqh analytics --ga4-property 123456789 --days 28 --design-report report.json
+dqh analytics --from stats.csv        # no GA4 access needed
+```
+
+- **Screen manifest:** `design-system/screens.json` lists each screen's stable `id` and `route`, and optional `flows`, ordered lists of screen ids such as `["landing", "signup", "first-project"]`.
+- **Sending the id:** log a `screen_view` (or `page_view`) event with a `screen_id` parameter, and register `screen_id` as an event-scoped custom dimension in GA4. Without a custom dimension, use `--dimension pagePath`: pages are matched to manifest routes, including `:param` routes like `/product/:id`.
+- **Sources:** the GA4 Data API (`runReport`, v1beta; needs a bearer token with the `analytics.readonly` scope in `GOOGLE_ACCESS_TOKEN`, which is never printed or stored), or a CSV/JSON file with columns `screen`, `users`, and optionally `views`, `sessions`, `engagementSeconds`. Columns named like GA4 metrics (`Views`, `Active users`, `Sessions`, `User engagement duration`) are recognised, but the screen column must be called `screen`, `screen_id` or `id`. Firebase apps can export to GA4 or BigQuery; read BigQuery with a query that produces the same columns. The GA4 reader follows Google's documentation but has not been run against a live property here.
+- **Drop-off is an approximation.** It is the share of users who reached the previous step who also reached this one, with a 95% range (Wilson interval). It counts people who reached each screen, not people who went through them in order, so a deep link can make a step larger than the one before it (shown as not strictly sequential). GA4's sequential funnel API is still alpha, so it is not used.
+- **Small samples:** a rate with fewer than `--min-sample` users (default 100) at the previous step is marked directional.
+- **Design versus usage:** pass the JSON from `dqh review --out report.json` to show design score and blocking findings beside each screen. A rank correlation between design score and the share of users who continue is computed only when at least 8 screens have both. Below that the report says no link is claimed, and even above it the figure is a hint, not proof.
+- **Screen id checks:** screens that never reported, ids that are not in the manifest, and views with no id are listed. `--src <dir>` adds a rough scan of your source for each id and for analytics calls; it cannot prove an event is sent.
+- Analytics never blocks anything. It only informs priorities.
+
 Contrast pairs checked by default use these token names: `text`, `mutedText`, `primaryText`, `primary`, `background`, `surface`, `danger`. Override with `contrastPairs` in `system.json`.
 
 ## Settings
@@ -88,13 +107,14 @@ Layered, lowest to highest priority: `~/.dqh/settings.json`, `dqh.config.json` i
 | `model` | `--model` | `DQH_MODEL` | model used for ratings |
 | `costCapUsd` | `--cost-cap` | `DQH_COST_CAP_USD` | hard stop per run |
 | `previewUrl` | `--preview-url` | `DQH_PREVIEW_URL` | any host works |
+| `ga4PropertyId` | `--ga4-property` (analytics) | `DQH_GA4_PROPERTY_ID` | numeric GA4 property id |
 | `modelPrices` | (file only) | (file only) | `{ "model-id": { "inputPerMTokUsd": 1, "outputPerMTokUsd": 5 } }` for models not in the built-in price table |
 
 The mode presets are placeholders to calibrate against real runs.
 
 ## Roadmap
 
-M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer, overrides, cost cap and PR comment (done), M4 analytics, M5 optional capped self-check loop, M6 calibration tooling. Web only for v1.
+M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer, overrides, cost cap and PR comment (done), M4 analytics (done), M5 optional capped self-check loop, M6 calibration tooling. Web only for v1.
 
 ## Licence
 

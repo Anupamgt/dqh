@@ -5,6 +5,16 @@ import { promisify } from "node:util";
 import { Command, CommanderError } from "commander";
 import { MeasureError, measureScreens, type RatingShot } from "@dqh/measure";
 import {
+  AnalyticsError,
+  buildPriorityReport,
+  designInfoFromReport,
+  fetchGa4Stats,
+  formatLint,
+  formatPriorityReport,
+  lintAgainstData,
+  lintSource,
+  parseStatsFile,
+  type ScreenStats,
   analyzeCoverage,
   applyOverrides,
   buildReport,
@@ -406,12 +416,96 @@ export async function run(argv: string[], io: Io): Promise<number> {
       }
     });
 
+  program
+    .command("analytics")
+    .description("Read per-screen usage (GA4 or a file), rank screens by users lost, and set it beside design scores")
+    .option("--from <file>", "read stats from a CSV or JSON file instead of GA4")
+    .option("--ga4-property <id>", "numeric GA4 property id (or set ga4PropertyId)")
+    .option("--days <n>", "how many days back to read from GA4", "28")
+    .option("--dimension <name>", "GA4 dimension that identifies a screen", "customEvent:screen_id")
+    .option("--design-report <file>", "JSON written by `dqh review --out`, to show design scores beside usage")
+    .option("--design-system <dir>", "design-system directory (for screens.json)", "design-system")
+    .option("--min-sample <n>", "users needed at a step before its rate is not marked directional", "100")
+    .option("--src <dir>", "also scan this source folder for screen ids (heuristic)")
+    .option("--out <file>", "also write the result as JSON")
+    .option("--json", "print JSON instead of text")
+    .action(
+      async (flags: {
+        from?: string;
+        ga4Property?: string;
+        days: string;
+        dimension: string;
+        designReport?: string;
+        designSystem: string;
+        minSample: string;
+        src?: string;
+        out?: string;
+        json?: boolean;
+      }) => {
+        const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home });
+        const ds = await loadDesignSystem(path.resolve(io.cwd, flags.designSystem));
+        if (!ds.screens?.screens.length) throw new ConfigError(`${path.join(flags.designSystem, "screens.json")}: add your screens (id and route) first`);
+        const minSample = Number(flags.minSample);
+        if (!Number.isInteger(minSample) || minSample < 1) throw new ConfigError("--min-sample must be a whole number of at least 1");
+
+        let stats: ScreenStats[];
+        let notes: string[] = [];
+        let days: number | undefined;
+        if (flags.from) {
+          const file = path.resolve(io.cwd, flags.from);
+          stats = parseStatsFile(await readFile(file, "utf8"), file);
+          notes = ["Stats were read from a file; the period and how users were counted are whatever the file used."];
+        } else {
+          const propertyId = flags.ga4Property ?? settings.ga4PropertyId;
+          const token = io.env["GOOGLE_ACCESS_TOKEN"];
+          if (!propertyId) throw new ConfigError("give --ga4-property (or set ga4PropertyId), or use --from <file>");
+          if (!token) throw new ConfigError("GOOGLE_ACCESS_TOKEN is not set (for example: gcloud auth print-access-token, with the analytics.readonly scope)");
+          days = Number(flags.days);
+          const result = await fetchGa4Stats({
+            propertyId,
+            token,
+            days,
+            dimension: flags.dimension,
+            screens: ds.screens.screens,
+            fetchImpl: io.fetchImpl,
+          });
+          stats = result.stats;
+          notes = result.notes;
+        }
+
+        let design;
+        if (flags.designReport) {
+          let json: unknown;
+          try {
+            json = JSON.parse(await readFile(path.resolve(io.cwd, flags.designReport), "utf8"));
+          } catch (error) {
+            throw new ConfigError(`${flags.designReport}: ${(error as Error).message.split("\n")[0]}`);
+          }
+          design = designInfoFromReport(json);
+        }
+
+        const manifestIds = ds.screens.screens.map((s) => s.id);
+        const priority = buildPriorityReport({ screens: ds.screens.screens, flows: ds.screens.flows, stats, design, minSample, days });
+        const lint = lintAgainstData(manifestIds, stats);
+        const sourceLint = flags.src ? await lintSource(path.resolve(io.cwd, flags.src), manifestIds) : undefined;
+
+        if (flags.out) await writeFile(path.resolve(io.cwd, flags.out), JSON.stringify({ priority, lint, sourceLint, notes }, null, 2) + "\n", "utf8");
+        if (flags.json) {
+          io.out(JSON.stringify({ priority, lint, sourceLint, notes }, null, 2) + "\n");
+        } else {
+          io.out(formatPriorityReport(priority));
+          io.out("\n" + formatLint(lint, sourceLint));
+          for (const note of notes) io.out(`Note: ${note}\n`);
+        }
+      },
+    );
+
   try {
     await program.parseAsync(argv, { from: "user" });
     return exitCode;
   } catch (error) {
     if (error instanceof CommanderError) return error.exitCode;
-    if (error instanceof ConfigError || error instanceof LlmError) {
+    if (error instanceof ConfigError || error instanceof LlmError || error instanceof AnalyticsError) {
       io.err(`error: ${error.message}\n`);
       return 1;
     }

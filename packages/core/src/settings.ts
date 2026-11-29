@@ -38,6 +38,8 @@ export const partialSettingsSchema = z
     ci: z.string().min(1),
     /** Installed browser to drive: "msedge", "chrome", or "chromium" for a Playwright-managed one. */
     browserChannel: z.string().min(1),
+    /** Numeric GA4 property id, used by `dqh analytics`. */
+    ga4PropertyId: z.string().regex(/^\d+$/, "must be the numeric property id"),
     /** Price per million tokens, for models not in the built-in table. Used to enforce costCapUsd. */
     modelPrices: z.record(z.string(), z.object({ inputPerMTokUsd: z.number().nonnegative(), outputPerMTokUsd: z.number().nonnegative() })),
   })
@@ -56,6 +58,7 @@ export interface Settings {
   previewUrl?: string;
   ci?: string;
   browserChannel?: string;
+  ga4PropertyId?: string;
   modelPrices?: Record<string, { inputPerMTokUsd: number; outputPerMTokUsd: number }>;
 }
 
@@ -116,7 +119,7 @@ export function resolveSettings(layers: SettingsLayer[]): ResolvedSettings {
   };
 
   const provenance = {} as Record<SettingKey, string>;
-  const keys: SettingKey[] = ["mode", "maxIterations", "effort", "model", "costCapUsd", "viewports", "previewUrl", "ci", "browserChannel", "modelPrices"];
+  const keys: SettingKey[] = ["mode", "maxIterations", "effort", "model", "costCapUsd", "viewports", "previewUrl", "ci", "browserChannel", "ga4PropertyId", "modelPrices"];
   for (const key of keys) {
     provenance[key] =
       explicitSource[key] ??
@@ -170,6 +173,7 @@ export function settingsFromEnv(env: Record<string, string | undefined>): Partia
     ["previewUrl", str("DQH_PREVIEW_URL")],
     ["ci", str("DQH_CI")],
     ["browserChannel", str("DQH_BROWSER_CHANNEL")],
+    ["ga4PropertyId", str("DQH_GA4_PROPERTY_ID")],
   ];
   for (const [key, value] of entries) if (value !== undefined) raw[key] = value;
   return parsePartialSettings(raw, "environment");

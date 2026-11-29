@@ -236,6 +236,108 @@ describe("dqh check", () => {
   });
 });
 
+describe("dqh analytics", () => {
+  const screens = {
+    screens: [
+      { id: "land", route: "/" },
+      { id: "form", route: "/form" },
+      { id: "done", route: "/done" },
+    ],
+    flows: [{ id: "signup", steps: ["land", "form", "done"] }],
+  };
+
+  async function project(): Promise<string> {
+    const dir = await mkdtemp(path.join(tmpdir(), "dqh-an-"));
+    await writeDesignSystem(path.join(dir, "design-system"), starterDesignSystem({ name: "T" }), { screens, preview: false });
+    return dir;
+  }
+
+  async function analytics(dir: string, argv: string[], env: Record<string, string> = {}, fetchImpl?: typeof fetch) {
+    let out = "";
+    let err = "";
+    const code = await run(["analytics", ...argv], { out: (t) => (out += t), err: (t) => (err += t), cwd: dir, env, home: dir, fetchImpl });
+    return { code, out, err };
+  }
+
+  it("reads a stats file, ranks by users lost and flags the unknown id", async () => {
+    const dir = await project();
+    await writeFile(path.join(dir, "stats.csv"), "screen,views,users\nland,2000,1000\nform,700,400\ndone,300,300\ntypo,3,2\n");
+    const { code, out } = await analytics(dir, ["--from", "stats.csv"]);
+    expect(code).toBe(0);
+    expect(out).toContain("1. form: 400 users");
+    expect(out).toContain("600 users lost");
+    expect(out).toContain("typo (3)");
+    expect(out).toContain("not in screens.json");
+  });
+
+  it("puts design scores from a review report beside usage", async () => {
+    const dir = await project();
+    await writeFile(path.join(dir, "stats.json"), JSON.stringify([{ screen: "land", users: 1000 }, { screen: "form", users: 400 }]));
+    await writeFile(
+      path.join(dir, "report.json"),
+      JSON.stringify({ ratings: { screens: [{ screen: "form", viewport: "phone", total: 42 }] }, findings: [{ screen: "form", severity: "error" }] }),
+    );
+    const { out } = await analytics(dir, ["--from", "stats.json", "--design-report", "report.json"]);
+    expect(out).toContain("design 42/100");
+    expect(out).toContain("1 blocking finding");
+    expect(out).toContain("no link");
+  });
+
+  it("reads GA4 with a bearer token from the environment and does not print it", async () => {
+    const dir = await project();
+    let auth = "";
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      auth = (init.headers as Record<string, string>)["authorization"] ?? "";
+      const rows = [["land", "10", "100", "1", "5"], ["form", "5", "40", "1", "5"]].map(([d, v, u, s, e]) => ({
+        dimensionValues: [{ value: d }],
+        metricValues: [v, u, s, e].map((value) => ({ value })),
+      }));
+      return new Response(JSON.stringify({ rows, rowCount: 2 }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const { code, out, err } = await analytics(dir, ["--ga4-property", "42", "--days", "7"], { GOOGLE_ACCESS_TOKEN: "tok-123" }, fetchImpl);
+    expect(code).toBe(0);
+    expect(auth).toBe("Bearer tok-123");
+    expect(out).toContain("last 7 days");
+    expect(out + err).not.toContain("tok-123");
+  });
+
+  it("explains what is missing instead of guessing", async () => {
+    const dir = await project();
+    const noProperty = await analytics(dir, [], { GOOGLE_ACCESS_TOKEN: "t" });
+    expect(noProperty.code).toBe(1);
+    expect(noProperty.err).toContain("ga4-property");
+    const noToken = await analytics(dir, ["--ga4-property", "1"]);
+    expect(noToken.code).toBe(1);
+    expect(noToken.err).toContain("GOOGLE_ACCESS_TOKEN");
+  });
+
+  it("reports an API failure as an error", async () => {
+    const dir = await project();
+    const fetchImpl = (async () => new Response(JSON.stringify({ error: { message: "denied" } }), { status: 403 })) as unknown as typeof fetch;
+    const { code, err } = await analytics(dir, ["--ga4-property", "1"], { GOOGLE_ACCESS_TOKEN: "t" }, fetchImpl);
+    expect(code).toBe(1);
+    expect(err).toContain("HTTP 403");
+  });
+
+  it("scans source for screen ids when asked", async () => {
+    const dir = await project();
+    await mkdir(path.join(dir, "src"));
+    await writeFile(path.join(dir, "src", "a.tsx"), `gtag('event','screen_view',{screen_id:'land'})`);
+    await writeFile(path.join(dir, "stats.json"), JSON.stringify([{ screen: "land", users: 5 }]));
+    const { out } = await analytics(dir, ["--from", "stats.json", "--src", "src"]);
+    expect(out).toContain("never appear as text in the source: form, done");
+  });
+
+  it("writes JSON when asked", async () => {
+    const dir = await project();
+    await writeFile(path.join(dir, "stats.json"), JSON.stringify([{ screen: "land", users: 5 }]));
+    const { out } = await analytics(dir, ["--from", "stats.json", "--json"]);
+    const parsed = JSON.parse(out);
+    expect(parsed.priority.rows).toHaveLength(3);
+    expect(parsed.lint.silent).toEqual(["form", "done"]);
+  });
+});
+
 describe("dqh review", () => {
   let server: Server;
   let base: string;

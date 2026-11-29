@@ -2,5 +2,8 @@
   "screens": [
     { "id": "home", "route": "/", "name": "Home" },
     { "id": "settings", "route": "/settings", "name": "Settings" }
+  ],
+  "flows": [
+    { "id": "main", "steps": ["home", "settings"] }
   ]
 }

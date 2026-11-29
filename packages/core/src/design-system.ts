@@ -76,8 +76,20 @@ export const screensSchema = z
         }),
       )
       .refine((list) => new Set(list.map((s) => s.id)).size === list.length, "screen ids must be unique"),
+    /** Ordered journeys, e.g. landing -> signup -> first project. Drop-off is read along these. */
+    flows: z
+      .array(z.object({ id: z.string().min(1), steps: z.array(z.string().min(1)).min(2) }))
+      .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    const ids = new Set(value.screens.map((s) => s.id));
+    for (const flow of value.flows ?? []) {
+      for (const step of flow.steps) {
+        if (!ids.has(step)) ctx.addIssue({ code: "custom", message: `flow "${flow.id}" uses unknown screen "${step}"`, path: ["flows"] });
+      }
+    }
+  });
 
 export type Tokens = z.infer<typeof tokensSchema>;
 export type SystemConfig = z.infer<typeof systemSchema>;
