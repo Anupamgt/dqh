@@ -2,7 +2,7 @@
 
 An open-source harness that keeps UI built with AI tools within a design standard **you** set. Licensed under MIT.
 
-> Status: early. M0 (scaffold, settings, schemas, CLI) and M1 (`dqh init`: create, preview and steer a design system) are in place. Checks, scoring and the PR gate are not built yet.
+> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`) and M2 (`dqh check`: measured checks on a preview build and on added code) are in place. Scoring and the PR gate comment are not built yet.
 
 ## Idea
 
@@ -36,6 +36,19 @@ node packages/cli/dist/index.js init --name "My app" --primary "#0f766e" --offli
 - **Preview:** `preview.html` is written next to the files and shows colours, contrast results, type, spacing, radius and a sample form, all built from your tokens.
 - **Safety:** existing design systems are not overwritten without `--force`.
 
+## Check a build (`dqh check`)
+
+```
+dqh check --url https://preview.example.com --base origin/main
+```
+
+- **Pages:** each screen in `screens.json` (or `/`) is loaded at every viewport in your settings (default desktop and phone) in an installed Edge or Chrome, so no browser download is needed. Set `browserChannel` or `--browser` to choose.
+- **Measured by code:** text contrast against `minContrast`, tap targets against `minTapTargetPx` (touch viewports only), sideways page overflow, clipped text, and [axe-core](https://github.com/dequelabs/axe-core) accessibility violations. All of these are measurements, none is a model's opinion.
+- **Added code:** with `--base <ref>`, JSX elements added since that ref are counted. Elements that a component in `components.json` replaces (for example a native `<button>` where `Button` exists) lower the design-system share, which must reach `systemCoverage` (default 90%). Only elements on added lines count, and whitespace-only changes are ignored.
+- **Blocking:** failed contrast, tap-target, overflow, serious or critical axe findings, and a coverage share below the threshold block. Clipped text and minor axe findings only warn.
+- **Neutral:** if the browser can't start, a page can't be loaded, or the git diff fails, the result is neutral (exit code 3), never a block. A blocking finding from a part that did complete still fails.
+- **Exit codes:** 0 pass, 1 blocking findings or invalid input, 3 neutral.
+
 Contrast pairs checked by default use these token names: `text`, `mutedText`, `primaryText`, `primary`, `background`, `surface`, `danger`. Override with `contrastPairs` in `system.json`.
 
 ## Settings
@@ -55,7 +68,7 @@ The mode presets are placeholders to calibrate against real runs.
 
 ## Roadmap
 
-M1 design-system setup and steering (done), M2 deterministic measurer, M3 scorer and PR gate, M4 analytics, M5 optional capped self-check loop, M6 calibration tooling. Web only for v1.
+M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer and PR gate, M4 analytics, M5 optional capped self-check loop, M6 calibration tooling. Web only for v1.
 
 ## Licence
 

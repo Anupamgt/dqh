@@ -7,3 +7,5 @@ export * from "./preview.js";
 export * from "./write.js";
 export * from "./llm.js";
 export * from "./propose.js";
+export * from "./findings.js";
+export * from "./coverage.js";

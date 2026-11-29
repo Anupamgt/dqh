@@ -36,6 +36,8 @@ export const partialSettingsSchema = z
     viewports: z.array(viewportSchema).min(1),
     /** Free-form label for the CI system in use, e.g. "github-actions". Informational only. */
     ci: z.string().min(1),
+    /** Installed browser to drive: "msedge", "chrome", or "chromium" for a Playwright-managed one. */
+    browserChannel: z.string().min(1),
   })
   .partial()
   .strict();
@@ -51,6 +53,7 @@ export interface Settings {
   viewports: Viewport[];
   previewUrl?: string;
   ci?: string;
+  browserChannel?: string;
 }
 
 export const DEFAULT_VIEWPORTS: Viewport[] = [
@@ -110,7 +113,7 @@ export function resolveSettings(layers: SettingsLayer[]): ResolvedSettings {
   };
 
   const provenance = {} as Record<SettingKey, string>;
-  const keys: SettingKey[] = ["mode", "maxIterations", "effort", "model", "costCapUsd", "viewports", "previewUrl", "ci"];
+  const keys: SettingKey[] = ["mode", "maxIterations", "effort", "model", "costCapUsd", "viewports", "previewUrl", "ci", "browserChannel"];
   for (const key of keys) {
     provenance[key] =
       explicitSource[key] ??
@@ -163,6 +166,7 @@ export function settingsFromEnv(env: Record<string, string | undefined>): Partia
     ["costCapUsd", num("DQH_COST_CAP_USD")],
     ["previewUrl", str("DQH_PREVIEW_URL")],
     ["ci", str("DQH_CI")],
+    ["browserChannel", str("DQH_BROWSER_CHANNEL")],
   ];
   for (const [key, value] of entries) if (value !== undefined) raw[key] = value;
   return parsePartialSettings(raw, "environment");

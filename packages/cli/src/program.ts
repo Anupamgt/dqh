@@ -1,7 +1,16 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import { Command, CommanderError } from "commander";
+import { MeasureError, measureScreens } from "@dqh/measure";
 import {
+  analyzeCoverage,
+  buildReport,
+  formatReport,
+  parseAddedLines,
+  type CoverageSummary,
+  type Finding,
   AnthropicClient,
   ConfigError,
   LlmError,
@@ -83,8 +92,22 @@ function addSettingFlags(command: Command): Command {
     .option("--preview-url <url>", "URL of the preview build to review");
 }
 
+const execFileAsync = promisify(execFile);
+
+/** Exit codes for `dqh check`: 0 pass, 1 blocking findings or bad input, 3 neutral (could not complete). */
+export const EXIT_NEUTRAL = 3;
+
+interface CheckFlags extends SettingFlags {
+  url?: string;
+  designSystem: string;
+  base?: string;
+  out?: string;
+  screenshots?: string;
+  browser?: string;
+  json?: boolean;
+}
+
 const NOT_YET: Record<string, string> = {
-  check: "M2 (deterministic checks)",
   review: "M3 (scoring, report and PR gate)",
 };
 
@@ -192,6 +215,78 @@ export async function run(argv: string[], io: Io): Promise<number> {
       io.out(`\nSaved ${files.length} files in ${dir}\n${contrast.text}`);
       if (!contrast.ok) io.out("Some colour pairs fail the contrast threshold. Edit tokens.json or steer again.\n");
       if (!llm) io.out("To change the design, edit the files or re-run with --primary <hex> --force. Steering with a model needs ANTHROPIC_API_KEY.\n");
+    });
+
+  addSettingFlags(program.command("check").description("Measure a preview build and added code against the design system"))
+    .option("--url <url>", "preview build to measure (or set previewUrl)")
+    .option("--design-system <dir>", "design-system directory", "design-system")
+    .option("--base <ref>", "git ref to diff against for design-system coverage of added code")
+    .option("--out <file>", "also write the report as JSON")
+    .option("--screenshots <dir>", "save full-page screenshots here")
+    .option("--browser <channel>", "msedge, chrome or chromium")
+    .option("--json", "print JSON instead of text")
+    .action(async (flags: CheckFlags) => {
+      const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home, flags: flagsToSettings(flags) });
+      const ds = await loadDesignSystem(path.resolve(io.cwd, flags.designSystem));
+      const url = flags.url ?? settings.previewUrl;
+      if (!url && !flags.base) {
+        throw new ConfigError("nothing to check: give --url (or set previewUrl) and/or --base <git ref>");
+      }
+      if (flags.base && !ds.components) {
+        throw new ConfigError(`${path.join(flags.designSystem, "components.json")}: needed to measure design-system coverage with --base`);
+      }
+
+      const findings: Finding[] = [];
+      const measured: string[] = [];
+      const neutral: string[] = [];
+      let coverage: CoverageSummary | undefined;
+
+      if (flags.base) {
+        try {
+          const { stdout } = await execFileAsync("git", ["diff", "-U0", "-w", "--no-color", "--no-ext-diff", `${flags.base}...HEAD`], {
+            cwd: io.cwd,
+            maxBuffer: 64 * 1024 * 1024,
+          });
+          const added = parseAddedLines(stdout);
+          const files = [];
+          for (const file of added.keys()) {
+            try {
+              files.push({ path: file, text: await readFile(path.join(io.cwd, file), "utf8") });
+            } catch {
+              // file was deleted or is unreadable; nothing was added there
+            }
+          }
+          const result = analyzeCoverage({ files, added, components: ds.components!, threshold: ds.system.thresholds.systemCoverage });
+          coverage = result.summary;
+          findings.push(...result.findings);
+        } catch (error) {
+          neutral.push(`Could not read the git diff against ${flags.base}: ${(error as Error).message.split("\n")[0]}`);
+        }
+      }
+
+      if (url) {
+        try {
+          const screens = ds.screens?.screens.length ? ds.screens.screens : [{ id: "page", route: "/" }];
+          const result = await measureScreens({
+            baseUrl: url,
+            screens,
+            viewports: settings.viewports,
+            thresholds: ds.system.thresholds,
+            channel: flags.browser ?? settings.browserChannel,
+            screenshotDir: flags.screenshots ? path.resolve(io.cwd, flags.screenshots) : undefined,
+          });
+          findings.push(...result.findings);
+          measured.push(...result.measured);
+        } catch (error) {
+          if (!(error instanceof MeasureError)) throw error;
+          neutral.push(error.message);
+        }
+      }
+
+      const report = buildReport({ findings, coverage, measured, neutralReason: neutral.length ? neutral.join(" ") : undefined });
+      if (flags.out) await writeFile(path.resolve(io.cwd, flags.out), JSON.stringify(report, null, 2) + "\n", "utf8");
+      io.out(flags.json ? JSON.stringify(report, null, 2) + "\n" : formatReport(report));
+      exitCode = report.status === "fail" ? 1 : report.status === "neutral" ? EXIT_NEUTRAL : 0;
     });
 
   for (const [name, milestone] of Object.entries(NOT_YET)) {
