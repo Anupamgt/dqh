@@ -863,3 +863,163 @@ describe("dqh capture-set, calibrate and audit", () => {
     }, 90_000);
   });
 });
+
+describe("Vercel previews in GitHub CI", () => {
+  const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>T</title>`;
+  const GOOD = `<!doctype html><html lang="en"><head>${head}</head><body style="margin:0;color:#111827;background:#fff"><main><h1>Hi</h1><p>fine</p></main></body></html>`;
+  let server: Server;
+  let base: string;
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      if (req.url === "/gated" && req.headers["x-vercel-protection-bypass"] !== "s3cret-value") return void res.writeHead(401).end("login");
+      if (req.url !== "/good" && req.url !== "/gated") return void res.writeHead(404).end();
+      res.writeHead(200, { "content-type": "text/html" }).end(GOOD);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  async function project(route = "/good"): Promise<string> {
+    const dir = await mkdtemp(path.join(tmpdir(), "dqh-vercel-"));
+    await writeDesignSystem(path.join(dir, "design-system"), starterDesignSystem({ name: "T" }), { screens: { screens: [{ id: "page", route }] }, preview: false });
+    await writeFile(path.join(dir, "dqh.config.json"), JSON.stringify({ viewports: [{ name: "phone", width: 390, height: 844 }] }));
+    return dir;
+  }
+
+  async function cmd(dir: string, argv: string[], env: Record<string, string> = {}, fetchImpl?: typeof fetch) {
+    let out = "";
+    let err = "";
+    const code = await run(argv, { out: (t) => (out += t), err: (t) => (err += t), cwd: dir, env, home: dir, fetchImpl });
+    return { code, out, err };
+  }
+
+  async function eventFile(dir: string, over: { state?: string; environment?: string; url?: string } = {}): Promise<string> {
+    const file = path.join(dir, "event.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        deployment_status: { state: over.state ?? "success", environment_url: over.url ?? base },
+        deployment: { sha: "d".repeat(40), environment: over.environment ?? "Preview" },
+      }),
+    );
+    return file;
+  }
+
+  describe("dqh init-ci", () => {
+    it("writes the workflow, says what to set up, and will not overwrite it", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "dqh-ci-"));
+      const first = await cmd(dir, ["init-ci", "--ref", "abc1234"]);
+      expect(first.code).toBe(0);
+      const text = await readFile(path.join(dir, ".github", "workflows", "dqh.yml"), "utf8");
+      expect(text).toContain("DQH_REF: abc1234");
+      expect(first.out).toContain("VERCEL_AUTOMATION_BYPASS_SECRET");
+      expect(first.out).not.toContain("Pin --ref");
+
+      const again = await cmd(dir, ["init-ci"]);
+      expect(again.code).toBe(1);
+      expect(again.err).toContain("already exists");
+      const forced = await cmd(dir, ["init-ci", "--force"]);
+      expect(forced.code).toBe(0);
+      expect(forced.out).toContain("Pin --ref to a commit");
+    });
+
+    it("rejects a ref that could inject shell", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "dqh-ci-"));
+      const { code, err } = await cmd(dir, ["init-ci", "--ref", "main; echo hi"]);
+      expect(code).toBe(1);
+      expect(err).toContain("plain branch");
+    });
+  });
+
+  describe("--from-deployment", () => {
+    it("skips production and unfinished deployments without failing", async () => {
+      const dir = await project();
+      const prod = await cmd(dir, ["check", "--from-deployment"], { GITHUB_EVENT_PATH: await eventFile(dir, { environment: "Production" }) });
+      expect(prod.code).toBe(0);
+      expect(prod.out).toContain("Skipped:");
+      expect(prod.out).toContain("production");
+      const pending = await cmd(dir, ["check", "--from-deployment", "--json"], { GITHUB_EVENT_PATH: await eventFile(dir, { state: "pending" }) });
+      expect(pending.code).toBe(0);
+      expect(JSON.parse(pending.out)).toMatchObject({ status: "skipped" });
+    });
+
+    it("explains that it only works inside GitHub Actions, and rejects other events", async () => {
+      const dir = await project();
+      const outside = await cmd(dir, ["check", "--from-deployment"]);
+      expect(outside.code).toBe(1);
+      expect(outside.err).toContain("GITHUB_EVENT_PATH");
+      const other = path.join(dir, "pr.json");
+      await writeFile(other, JSON.stringify({ pull_request: { number: 1 } }));
+      const wrong = await cmd(dir, ["check", "--from-deployment"], { GITHUB_EVENT_PATH: other });
+      expect(wrong.code).toBe(1);
+      expect(wrong.err).toContain("not a deployment_status");
+    });
+
+    it("checks the preview URL from the event, and warns rather than fails when no pull request is found", async () => {
+      const dir = await project();
+      const calls: string[] = [];
+      const fetchImpl = (async (url: string) => (calls.push(url), new Response("[]", { status: 200 }))) as unknown as typeof fetch;
+      const { code, out, err } = await cmd(
+        dir,
+        ["check", "--from-deployment"],
+        { GITHUB_EVENT_PATH: await eventFile(dir), GITHUB_REPOSITORY: "o/r", GITHUB_TOKEN: "t" },
+        fetchImpl,
+      );
+      expect(code).toBe(0);
+      expect(out).toContain("Design check: Pass");
+      expect(out).toContain("page@phone");
+      expect(calls[0]).toContain(`/repos/o/r/commits/${"d".repeat(40)}/pulls`);
+      expect(err).toContain("no open pull request found");
+    }, 90_000);
+
+    it("finds the pull request from the commit and posts one comment on it", async () => {
+      const dir = await project();
+      const posted: { url: string; method: string }[] = [];
+      const fetchImpl = (async (url: string, init: RequestInit = {}) => {
+        const method = init.method ?? "GET";
+        posted.push({ url, method });
+        if (url.includes("/commits/")) return new Response(JSON.stringify([{ number: 7, state: "open", base: { ref: "main" } }]), { status: 200 });
+        if (method === "GET") return new Response("[]", { status: 200 });
+        return new Response(JSON.stringify({ html_url: "https://github.com/o/r/pull/7#c1" }), { status: 201 });
+      }) as unknown as typeof fetch;
+      const { code, out } = await cmd(
+        dir,
+        ["review", "--from-deployment", "--comment"],
+        { GITHUB_EVENT_PATH: await eventFile(dir), GITHUB_REPOSITORY: "o/r", GITHUB_TOKEN: "t" },
+        fetchImpl,
+      );
+      expect(code).toBe(0);
+      expect(out).toContain("Comment created on o/r#7");
+      expect(posted.some((c) => c.method === "POST" && c.url.endsWith("/issues/7/comments"))).toBe(true);
+    }, 90_000);
+  });
+
+  describe("protected previews", () => {
+    it("says what to set when the preview asks for a login", async () => {
+      const dir = await project("/gated");
+      const { code, out } = await cmd(dir, ["check", "--url", base]);
+      expect(code).toBe(3);
+      expect(out).toContain("HTTP 401");
+      expect(out).toContain("VERCEL_AUTOMATION_BYPASS_SECRET");
+    }, 90_000);
+
+    it("uses the Vercel bypass secret from the environment, and never prints it", async () => {
+      const dir = await project("/gated");
+      const { code, out, err } = await cmd(dir, ["check", "--url", base], { VERCEL_AUTOMATION_BYPASS_SECRET: "s3cret-value" });
+      expect(code).toBe(0);
+      expect(out).toContain("Design check: Pass");
+      expect(out + err).not.toContain("s3cret-value");
+    }, 90_000);
+
+    it("takes any header with --header, and rejects a malformed one without echoing it", async () => {
+      const dir = await project("/gated");
+      const ok = await cmd(dir, ["check", "--url", base, "--header", "x-vercel-protection-bypass: s3cret-value"]);
+      expect(ok.code).toBe(0);
+      const bad = await cmd(dir, ["check", "--url", base, "--header", "no-colon-s3cret-value"]);
+      expect(bad.code).toBe(1);
+      expect(bad.err).toContain("Name: value");
+      expect(bad.err).not.toContain("s3cret-value");
+    }, 90_000);
+  });
+});

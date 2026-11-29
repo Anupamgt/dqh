@@ -6,6 +6,11 @@ import { Command, CommanderError } from "commander";
 import { MeasureError, measureScreens, type RatingShot } from "@dqh/measure";
 import {
   AnalyticsError,
+  DEFAULT_DQH_REPO,
+  findPullRequestForSha,
+  previewVerdict,
+  readDeploymentEvent,
+  vercelWorkflow,
   auditVariance,
   compareToLabels,
   DEFAULT_RUBRIC,
@@ -149,6 +154,10 @@ interface CheckFlags extends SettingFlags {
   browser?: string;
   overrides: string;
   json?: boolean;
+  /** Extra request headers for the preview, as "Name: value". */
+  header?: string[];
+  /** Take the preview URL (and the pull request) from the GitHub deployment event. */
+  fromDeployment?: boolean;
 }
 
 interface ReviewFlags extends CheckFlags {
@@ -284,7 +293,69 @@ export async function run(argv: string[], io: Io): Promise<number> {
       .option("--out <file>", "also write the report as JSON")
       .option("--screenshots <dir>", "save full-page screenshots here")
       .option("--browser <channel>", "msedge, chrome or chromium")
+      .option("--header <name:value>", "extra request header for the preview, sent only to its own origin; repeatable", (v: string, prev: string[] = []) => [...prev, v])
       .option("--json", "print JSON instead of text");
+
+  const fromDeploymentFlag = (command: Command): Command =>
+    command.option("--from-deployment", "inside a GitHub deployment_status job (Vercel previews): take the preview URL, pull request and base branch from the event");
+
+  /** Headers for the preview. A Vercel bypass secret in the environment is added automatically. Values are never printed. */
+  const buildHeaders = (list: string[] = []): Record<string, string> => {
+    const out: Record<string, string> = {};
+    const secret = io.env["VERCEL_AUTOMATION_BYPASS_SECRET"];
+    if (secret) out["x-vercel-protection-bypass"] = secret;
+    for (const entry of list) {
+      const at = entry.indexOf(":");
+      const name = at > 0 ? entry.slice(0, at).trim() : "";
+      const value = at > 0 ? entry.slice(at + 1).trim() : "";
+      if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || !value) throw new ConfigError('--header must look like "Name: value"');
+      out[name.toLowerCase()] = value;
+    }
+    return out;
+  };
+
+  /**
+   * With --from-deployment, fill in the URL, pull request and base branch from the GitHub event.
+   * Returns why there is nothing to check (a production deployment, or one that is not ready), else undefined.
+   * Explicit flags always win. Failing to find the pull request is a warning, never a failure.
+   */
+  const applyDeployment = async (flags: CheckFlags & { pr?: string; repo?: string }): Promise<string | undefined> => {
+    if (!flags.fromDeployment) return undefined;
+    const eventPath = io.env["GITHUB_EVENT_PATH"];
+    if (!eventPath) throw new ConfigError("--from-deployment reads the GitHub event, so it only works inside GitHub Actions (GITHUB_EVENT_PATH is not set)");
+    let info;
+    try {
+      info = await readDeploymentEvent(eventPath);
+    } catch (error) {
+      if (error instanceof GithubError) throw new ConfigError(error.message);
+      throw error;
+    }
+    const verdict = previewVerdict(info);
+    if (!verdict.check) return verdict.reason;
+    flags.url ??= info.url;
+    flags.repo ??= io.env["GITHUB_REPOSITORY"];
+    const token = io.env["GITHUB_TOKEN"];
+    if (info.sha && flags.repo && token && (flags.pr === undefined || flags.base === undefined)) {
+      try {
+        const pr = await findPullRequestForSha({ repo: flags.repo, sha: info.sha, token, fetchImpl: io.fetchImpl });
+        if (!pr) {
+          io.err("warning: no open pull request found for this deployment's commit; checking the preview without a pull request\n");
+        } else {
+          flags.pr ??= String(pr.number);
+          // Coverage of added code needs components.json; without it only the page itself is measured.
+          const hasComponents = await readFile(path.join(path.resolve(io.cwd, flags.designSystem), "components.json"), "utf8").then(
+            () => true,
+            () => false,
+          );
+          if (flags.base === undefined && hasComponents) flags.base = `origin/${pr.baseRef}`;
+        }
+      } catch (error) {
+        if (!(error instanceof GithubError)) throw error;
+        io.err(`warning: could not look up the pull request: ${error.message}\n`);
+      }
+    }
+    return undefined;
+  };
 
   /**
    * Added lines of the code under review. By default that is what was committed since `base`. In the loop an agent
@@ -357,6 +428,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           channel: flags.browser ?? settings.browserChannel,
           screenshotDir: flags.screenshots ? path.resolve(io.cwd, flags.screenshots) : undefined,
           captureForRating,
+          extraHeaders: buildHeaders(flags.header),
         });
         findings.push(...result.findings);
         measured.push(...result.measured);
@@ -418,18 +490,28 @@ export async function run(argv: string[], io: Io): Promise<number> {
     return { ratings, ratingsNote, cost: { spentUsd: meter.spentUsd, capUsd: meter.cap } };
   };
 
-  addCheckFlags(program.command("check").description("Measure a preview build and added code against the design system (no model, no cost)")).action(
+  /** Print why a deployment is skipped. Not a failure: there was nothing to check. */
+  const reportSkip = (flags: CheckFlags, reason: string): void => {
+    io.out(flags.json ? JSON.stringify({ status: "skipped", reason }, null, 2) + "\n" : `Skipped: ${reason}.\n`);
+    exitCode = 0;
+  };
+
+  fromDeploymentFlag(addCheckFlags(program.command("check").description("Measure a preview build and added code against the design system (no model, no cost)"))).action(
     async (flags: CheckFlags) => {
+      const skip = await applyDeployment(flags);
+      if (skip) return reportSkip(flags, skip);
       await finish(flags, await gather(flags, false));
     },
   );
 
-  addCheckFlags(program.command("review").description("Run the check, then have a model rate what judgement is needed, and optionally comment on the PR"))
+  fromDeploymentFlag(addCheckFlags(program.command("review").description("Run the check, then have a model rate what judgement is needed, and optionally comment on the PR")))
     .option("--no-ratings", "skip the model ratings (same as check)")
     .option("--comment", "post or update one comment on the pull request (needs GITHUB_TOKEN)")
     .option("--pr <number>", "pull request number (default: from GitHub Actions)")
     .option("--repo <owner/name>", "repository (default: GITHUB_REPOSITORY)")
     .action(async (flags: ReviewFlags) => {
+      const skip = await applyDeployment(flags);
+      if (skip) return reportSkip(flags, skip);
       const apiKey = io.env["ANTHROPIC_API_KEY"];
       const llm: LlmClient | undefined = flags.ratings ? (io.llm ?? (apiKey ? new AnthropicClient({ apiKey }) : undefined)) : undefined;
       const g = await gather(flags, llm !== undefined);
@@ -553,6 +635,35 @@ export async function run(argv: string[], io: Io): Promise<number> {
       }
     });
 
+  program
+    .command("init-ci")
+    .description("Write a GitHub Actions workflow that checks every Vercel preview deployment and comments on the pull request")
+    .option("--ref <ref>", "dqh branch, tag or commit the workflow builds (pin a commit you have reviewed)", "main")
+    .option("--dqh-repo <owner/name>", "GitHub repository to build dqh from", DEFAULT_DQH_REPO)
+    .option("--file <path>", "where to write the workflow", ".github/workflows/dqh.yml")
+    .option("--force", "overwrite an existing file")
+    .action(async (flags: { ref: string; dqhRepo: string; file: string; force?: boolean }) => {
+      const target = path.resolve(io.cwd, flags.file);
+      const text = vercelWorkflow({ ref: flags.ref, repo: flags.dqhRepo });
+      if (!flags.force) {
+        try {
+          await readFile(target, "utf8");
+          throw new ConfigError(`${flags.file}: already exists (use --force to overwrite)`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, text, "utf8");
+      io.out(`Wrote ${flags.file}.\n\n`);
+      io.out("Before it can work:\n");
+      io.out("  1. If the Vercel project has Deployment Protection on: Vercel > Settings > Deployment Protection > Protection Bypass for Automation, create a secret, then add the same value as the GitHub secret VERCEL_AUTOMATION_BYPASS_SECRET.\n");
+      io.out("  2. Optional: add ANTHROPIC_API_KEY as a GitHub secret for advisory ratings. Without it only the measured checks run.\n");
+      io.out("  3. Commit design-system/ (run `dqh init` first) and push the workflow to your default branch; deployment_status workflows run from there.\n");
+      if (flags.ref === "main") io.out("\nThe workflow builds dqh from its main branch and runs it with your secrets. Pin --ref to a commit you have reviewed.\n");
+      io.out("This workflow has not been run on a real runner by the dqh authors yet: treat the first run as a test.\n");
+    });
+
   // ------------------------------------------------ trusting the ratings: capture-set, calibrate, audit
 
   interface SetFlags extends SettingFlags {
@@ -597,8 +708,9 @@ export async function run(argv: string[], io: Io): Promise<number> {
     .option("--design-system <dir>", "design-system directory", "design-system")
     .option("--dir <dir>", "where to write the screenshots and set.json", "calibration")
     .option("--browser <channel>", "msedge, chrome or chromium")
+    .option("--header <name:value>", "extra request header for the preview, sent only to its own origin; repeatable", (v: string, prev: string[] = []) => [...prev, v])
     .option("--force", "overwrite an existing set.json (your labels would be lost)")
-    .action(async (flags: SettingFlags & { url?: string; designSystem: string; dir: string; browser?: string; force?: boolean }) => {
+    .action(async (flags: SettingFlags & { url?: string; designSystem: string; dir: string; browser?: string; force?: boolean; header?: string[] }) => {
       const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home, flags: flagsToSettings(flags) });
       const ds = await loadDesignSystem(path.resolve(io.cwd, flags.designSystem));
       const url = flags.url ?? settings.previewUrl;
@@ -622,6 +734,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           thresholds: ds.system.thresholds,
           channel: flags.browser ?? settings.browserChannel,
           captureForRating: true,
+          extraHeaders: buildHeaders(flags.header),
         });
       } catch (error) {
         if (error instanceof MeasureError) throw new ConfigError(`could not capture: ${error.message}`);

@@ -26,6 +26,11 @@ export interface MeasureOptions {
   screenshotDir?: string;
   /** Also return a compressed screenshot per screen and viewport, for rating by a model. */
   captureForRating?: boolean;
+  /**
+   * Extra request headers, such as a deployment-protection bypass secret. They are sent only to the
+   * origin of `baseUrl`, never to fonts, analytics or any other third party the page loads.
+   */
+  extraHeaders?: Record<string, string>;
 }
 
 export interface RatingShot {
@@ -87,6 +92,15 @@ export async function measureScreens(options: MeasureOptions): Promise<MeasureRe
           deviceScaleFactor: 1,
         });
         try {
+          if (options.extraHeaders && Object.keys(options.extraHeaders).length > 0) {
+            const origin = new URL(options.baseUrl).origin;
+            const extra = options.extraHeaders;
+            await context.route("**/*", (route) => {
+              const request = route.request();
+              if (new URL(request.url()).origin === origin) return route.continue({ headers: { ...request.headers(), ...extra } });
+              return route.continue();
+            });
+          }
           const page = await context.newPage();
           let response;
           try {
@@ -94,7 +108,13 @@ export async function measureScreens(options: MeasureOptions): Promise<MeasureRe
           } catch (error) {
             throw new MeasureError(`Could not load ${url}: ${(error as Error).message.split("\n")[0]}`);
           }
-          if (response && response.status() >= 400) throw new MeasureError(`${url} returned HTTP ${response.status()}`);
+          if (response && response.status() >= 400) {
+            const hint =
+              response.status() === 401
+                ? " (the page asks for a login. For a Vercel preview with Deployment Protection, set VERCEL_AUTOMATION_BYPASS_SECRET or pass --header)"
+                : "";
+            throw new MeasureError(`${url} returned HTTP ${response.status()}${hint}`);
+          }
           await page.waitForLoadState("networkidle", { timeout: 3000 }).catch(() => undefined);
 
           const tag = { screen: screen.id, viewport: viewport.name };

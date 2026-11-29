@@ -2,7 +2,7 @@
 
 An open-source harness that keeps UI built with AI tools within a design standard **you** set. Licensed under MIT.
 
-> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`), M2 (`dqh check`: measured checks), M3 (`dqh review`: model ratings, overrides, cost cap, PR comment), M4 (`dqh analytics`: usage per screen, ranked beside design scores), M5 (`dqh loop`: capped self-check loop for coding agents) and M6 (`dqh capture-set`, `calibrate`, `audit`: how far to trust the ratings) are in place.
+> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`), M2 (`dqh check`: measured checks), M3 (`dqh review`: model ratings, overrides, cost cap, PR comment), M4 (`dqh analytics`: usage per screen, ranked beside design scores), M5 (`dqh loop`: capped self-check loop for coding agents) M6 (`dqh capture-set`, `calibrate`, `audit`: how far to trust the ratings) and M7 (`dqh init-ci`, `--from-deployment`: Vercel previews checked in GitHub CI) are in place.
 
 ## Idea
 
@@ -93,6 +93,22 @@ dqh loop --url http://localhost:3000 --run 'my-agent --task-file "$DQH_BRIEF"'  
 - Add `.dqh/` to `.gitignore`.
 - `effort` is not used by the loop yet.
 
+## Vercel previews and GitHub CI (`dqh init-ci`)
+
+If Vercel is connected to your GitHub repository, every pull request gets a preview deployment. dqh can check each one and keep one comment on the pull request up to date.
+
+```
+dqh init                          # once: create and commit design-system/
+dqh init-ci --ref <commit>        # writes .github/workflows/dqh.yml
+```
+
+- **How it fires:** Vercel reports deployments to GitHub as `deployment_status` events by default. The workflow runs when one succeeds and calls `dqh review --from-deployment --comment`. That reads the preview URL and commit from the event, finds the open pull request for the commit through the GitHub API, and posts the comment there. A `repository_dispatch` event of type `vercel.deployment.success` is read too, but the generated workflow does not use it. Production deployments and unfinished ones are skipped with exit 0.
+- **Merging is gated only by measured findings.** Exit 1 (blocking findings) fails the job. Exit 3 (the check could not complete) is turned into a warning, so a tool failure never blocks a merge. Ratings stay advisory.
+- **Deployment Protection:** previews are often behind Vercel login. Create a Protection Bypass for Automation secret in the Vercel project, and add the same value as the GitHub secret `VERCEL_AUTOMATION_BYPASS_SECRET`. dqh sends it as the `x-vercel-protection-bypass` header, **only to the preview's own origin**, never to fonts, analytics or other third parties the page loads. Without it a protected preview returns HTTP 401 and the check is neutral, with a message saying so. Other headers can be added with `--header "Name: value"` (repeatable). Header values are never printed.
+- **Added code:** when the pull request is found and `design-system/components.json` exists, `--base origin/<the branch it targets>` is used, so design-system coverage is measured on the code the pull request adds. The workflow checks out the full history for this. If that diff cannot be read, the result is neutral rather than a failure.
+- **Secrets and untrusted code:** the job runs with your secrets, so it never installs or runs the pull request's own packages. It builds dqh from a separate clone and only reads your source as text. Pin `--ref` to a commit you have reviewed. `deployment_status` workflows run from the default branch, so merge the workflow there first, and pull requests from forks will not have your secrets.
+- **Not yet verified:** the workflow has not run on a real GitHub runner or against a live Vercel project. Facts taken from Vercel's and GitHub's documentation: the `x-vercel-protection-bypass` header, `VERCEL_AUTOMATION_BYPASS_SECRET`, and `deployment_status` as the default notification. Assumed, not confirmed: the field names read from the event (`environment_url`, `target_url`, `deployment.sha`), the name Vercel gives preview environments (anything not named production is treated as a preview), and Google Chrome being preinstalled on `ubuntu-latest`. dqh is not on npm yet, so the job builds it from source.
+
 ## How far to trust the ratings (`dqh capture-set`, `calibrate`, `audit`)
 
 Ratings are a model's opinion and never block anything. These three commands tell you how much weight they deserve.
@@ -151,7 +167,7 @@ The mode presets are placeholders to calibrate against real runs.
 
 ## Roadmap
 
-M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer, overrides, cost cap and PR comment (done), M4 analytics (done), M5 optional capped self-check loop (done), M6 calibration and variance tooling (done). Web only for v1.
+M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer, overrides, cost cap and PR comment (done), M4 analytics (done), M5 optional capped self-check loop (done), M6 calibration and variance tooling (done), M7 Vercel and GitHub CI integration (done). Web only for v1.
 
 ## Licence
 

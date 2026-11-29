@@ -19,3 +19,5 @@ export * from "./ga4.js";
 export * from "./event-lint.js";
 export * from "./loop.js";
 export * from "./calibrate.js";
+export * from "./deployment.js";
+export * from "./ci.js";

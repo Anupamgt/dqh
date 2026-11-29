@@ -97,6 +97,36 @@ describe("measureScreens", () => {
     ).rejects.toThrow(MeasureError);
   }, 60_000);
 
+  it("sends extra headers to the page's own origin only, never to third parties it loads", async () => {
+    const seenByThirdParty: (string | undefined)[] = [];
+    const third = createServer((req, res) => {
+      seenByThirdParty.push(req.headers["x-vercel-protection-bypass"] as string | undefined);
+      res.writeHead(200, { "content-type": "image/gif" }).end(Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64"));
+    });
+    await new Promise<void>((resolve) => third.listen(0, "127.0.0.1", resolve));
+    const thirdUrl = `http://127.0.0.1:${(third.address() as AddressInfo).port}/pixel.gif`;
+
+    const gated = createServer((req, res) => {
+      if (req.headers["x-vercel-protection-bypass"] !== "s3cret") return void res.writeHead(401).end("login");
+      res
+        .writeHead(200, { "content-type": "text/html" })
+        .end(`<!doctype html><html lang="en"><head>${head}</head><body style="margin:0"><main><h1>Hi</h1><img alt="px" src="${thirdUrl}"></main></body></html>`);
+    });
+    await new Promise<void>((resolve) => gated.listen(0, "127.0.0.1", resolve));
+    const gatedUrl = `http://127.0.0.1:${(gated.address() as AddressInfo).port}`;
+    const options = { baseUrl: gatedUrl, screens: [{ id: "g", route: "/" }], viewports: viewports.slice(0, 1), thresholds };
+    try {
+      await expect(measureScreens(options)).rejects.toThrow(/HTTP 401.*VERCEL_AUTOMATION_BYPASS_SECRET/);
+      const result = await measureScreens({ ...options, extraHeaders: { "x-vercel-protection-bypass": "s3cret" } });
+      expect(result.measured).toEqual(["g@desktop"]);
+      expect(seenByThirdParty.length).toBeGreaterThan(0);
+      expect(seenByThirdParty.every((h) => h === undefined)).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => third.close(() => resolve()));
+      await new Promise<void>((resolve) => gated.close(() => resolve()));
+    }
+  }, 60_000);
+
   it("reports a missing browser clearly", async () => {
     await expect(
       measureScreens({ baseUrl: base, screens: [{ id: "good", route: "/good" }], viewports, thresholds, channel: "no-such-browser" }),

@@ -27,7 +27,7 @@ export interface PrTargetInput {
 /** Repo and PR number from flags, else from GitHub Actions environment variables. */
 export async function resolvePrTarget(input: PrTargetInput): Promise<PrTarget> {
   const repo = input.repo ?? input.env["GITHUB_REPOSITORY"];
-  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new GithubError(`repository must look like "owner/name" (got ${repo ? `"${repo}"` : "nothing"}); pass --repo or run in GitHub Actions`);
+  if (!repo || !/^[\w-][\w.-]*\/[\w-][\w.-]*$/.test(repo)) throw new GithubError(`repository must look like "owner/name" (got ${repo ? `"${repo}"` : "nothing"}); pass --repo or run in GitHub Actions`);
 
   let pr: number | undefined = input.pr !== undefined ? Number(input.pr) : undefined;
   if (pr === undefined) {
