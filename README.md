@@ -2,7 +2,7 @@
 
 An open-source harness that keeps UI built with AI tools within a design standard **you** set. Licensed under MIT.
 
-> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`), M2 (`dqh check`: measured checks) M3 (`dqh review`: model ratings, overrides, cost cap, PR comment) and M4 (`dqh analytics`: usage per screen, ranked beside design scores) are in place. The self-check loop and calibration tooling are not built yet.
+> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`), M2 (`dqh check`: measured checks) M3 (`dqh review`: model ratings, overrides, cost cap, PR comment), M4 (`dqh analytics`: usage per screen, ranked beside design scores) and M5 (`dqh loop`: capped self-check loop for coding agents) are in place. Calibration tooling is not built yet.
 
 ## Idea
 
@@ -74,6 +74,25 @@ dqh review --url https://preview.example.com --base origin/main --comment
 }
 ```
 
+## Self-check loop for a coding agent (`dqh loop`)
+
+`dqh loop` is the optional local loop. It measures the page, hands back a short fix list, and ends when the page passes or a cap is hit. It does not write code: your coding agent (or you) makes the fixes. Only measured, blocking findings drive it. Ratings never do.
+
+```
+dqh loop --url http://localhost:3000 --base main           # one check; run it again after each fix
+dqh loop --url http://localhost:3000 --run 'my-agent --task-file "$DQH_BRIEF"'   # dqh runs the fixer between checks
+```
+
+- **Two ways to drive it.** Without `--run`, each call is one check and the exit code says what to do: `0` passed, `2` fix and run again, `3` could not check, `4` stopped with findings left, `1` bad input. With `--run <command>` (run through your shell; `my-agent` above stands for any coding-agent command that accepts a task file), dqh runs it between checks, with `DQH_BRIEF` set to the fix list file and `DQH_ROUND` to the attempt number, and stops when the page passes or a cap is hit.
+- **Caps:** `maxIterations` is the number of fix attempts after the first check, so a loop with 2 can check three times. `mode fast` means 0 and is refused. The loop ends early when a fix attempt changes nothing (no progress) or brings back the findings from two checks ago (oscillation). Caps are saved when the loop starts, in `.dqh/loop.json`, so flags passed on later runs cannot raise them. Delete the file or pass `--restart` to start again.
+- **Cost:** checks are free. `--ratings` asks the model for advisory ratings once, on the last check, within `costCapUsd` and counted in the saved state.
+- **A check that cannot complete** (for example the preview server is down) is reported as could-not-check. It does not use a fix attempt and does not end the loop.
+- **Guarding the standard:** the fix list tells the agent not to edit `dqh.overrides.json` or the design-system folder. dqh fingerprints both when the loop starts. If either changes, the result carries a REVIEW line, because a pass may then come from a changed rule rather than a fix. This detects the change; it cannot stop an agent that deletes `.dqh/loop.json`.
+- **Added code:** with `--base`, the loop counts uncommitted edits and new untracked files as added code, so work in progress is judged. (`check` and `review` still use committed changes only.)
+- **Preview:** the preview URL must show the agent's edits, for example a dev server with hot reload.
+- Add `.dqh/` to `.gitignore`.
+- `effort` is not used by the loop yet.
+
 ## Usage beside design (`dqh analytics`)
 
 Which screens lose people, and do they look worse? `dqh analytics` reads per-screen usage, ranks screens by users lost along your flows, and puts each screen's design score beside it.
@@ -102,7 +121,7 @@ Layered, lowest to highest priority: `~/.dqh/settings.json`, `dqh.config.json` i
 | Setting | Flag | Env | Notes |
 |---|---|---|---|
 | `mode` | `--mode` | `DQH_MODE` | `fast`, `standard` or `deep`; sets defaults for the rest |
-| `maxIterations` | `--max-iterations` | `DQH_MAX_ITERATIONS` | 0 means a single pass |
+| `maxIterations` | `--max-iterations` | `DQH_MAX_ITERATIONS` | 0 means a single pass; fix attempts for `dqh loop` |
 | `effort` | `--effort` | `DQH_EFFORT` | `low`, `medium` or `high` |
 | `model` | `--model` | `DQH_MODEL` | model used for ratings |
 | `costCapUsd` | `--cost-cap` | `DQH_COST_CAP_USD` | hard stop per run |
@@ -114,7 +133,7 @@ The mode presets are placeholders to calibrate against real runs.
 
 ## Roadmap
 
-M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer, overrides, cost cap and PR comment (done), M4 analytics (done), M5 optional capped self-check loop, M6 calibration tooling. Web only for v1.
+M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer, overrides, cost cap and PR comment (done), M4 analytics (done), M5 optional capped self-check loop (done), M6 calibration tooling. Web only for v1.
 
 ## Licence
 

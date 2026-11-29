@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadDesignSystem, starterDesignSystem, writeDesignSystem, type LlmClient } from "@dqh/core";
-import { run } from "./program.js";
+import { run, type Io } from "./program.js";
 
 async function invoke(argv: string[], cwd?: string, env: Record<string, string> = {}) {
   const dir = cwd ?? (await mkdtemp(path.join(tmpdir(), "dqh-cli-")));
@@ -508,5 +508,220 @@ describe("dqh review", () => {
       expect(code).toBe(0);
       expect(err).toContain("GITHUB_TOKEN");
     }, 90_000);
+  });
+});
+
+describe("dqh loop", () => {
+  let server: Server;
+  let base: string;
+  const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>T</title>`;
+  const page = (body: string) => `<!doctype html><html lang="en"><head>${head}</head><body style="margin:0;background:#fff;color:#111827"><main><h1>Hi</h1>${body}</main></body></html>`;
+  const GOOD = page(`<p>fine text</p>`);
+  const BAD_A = page(`<p id="a" style="color:#cccccc">faint</p>`);
+  const BAD_B = page(`<p id="b" style="color:#cccccc">faint</p>`);
+  const pages: Record<string, string> = {};
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      const html = pages[req.url ?? ""];
+      if (!html) return void res.writeHead(404).end();
+      res.writeHead(200, { "content-type": "text/html" }).end(html);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  const components = { components: { Button: { import: "@/ui/button", replaces: ["button"] } } };
+
+  async function project(): Promise<string> {
+    const dir = await mkdtemp(path.join(tmpdir(), "dqh-loop-"));
+    await writeDesignSystem(path.join(dir, "design-system"), starterDesignSystem({ name: "T" }), {
+      components,
+      screens: { screens: [{ id: "page", route: "/page" }] },
+      preview: false,
+    });
+    // one viewport keeps these browser tests quick
+    await writeFile(path.join(dir, "dqh.config.json"), JSON.stringify({ viewports: [{ name: "phone", width: 390, height: 844 }] }));
+    return dir;
+  }
+
+  async function loop(dir: string, argv: string[], opts: { exec?: Io["exec"]; llm?: LlmClient } = {}) {
+    let out = "";
+    let err = "";
+    const code = await run(["loop", ...argv], { out: (t) => (out += t), err: (t) => (err += t), cwd: dir, env: {}, home: dir, exec: opts.exec, llm: opts.llm });
+    return { code, out, err };
+  }
+  const readState = async (dir: string) => JSON.parse(await readFile(path.join(dir, ".dqh", "loop.json"), "utf8"));
+
+  it("hands back a fix list, then passes once the page is fixed, then refuses to go on", async () => {
+    pages["/page"] = BAD_A;
+    const dir = await project();
+    const first = await loop(dir, ["--url", base]);
+    expect(first.code).toBe(2);
+    expect(first.out).toContain("Result: FAIL, 1 blocking finding");
+    expect(first.out).toContain("[contrast]");
+    expect(first.out).toContain("how:");
+    expect(first.out).toContain("then run `dqh loop` again");
+
+    pages["/page"] = GOOD;
+    const second = await loop(dir, ["--url", base]);
+    expect(second.code).toBe(0);
+    expect(second.out).toContain("Result: PASS");
+    expect((await readState(dir)).finished).toMatchObject({ reason: "passed", round: 1 });
+
+    const third = await loop(dir, ["--url", base]);
+    expect(third.code).toBe(1);
+    expect(third.err).toContain("already ended");
+    const restarted = await loop(dir, ["--url", base, "--restart"]);
+    expect(restarted.code).toBe(0);
+  }, 120_000);
+
+  it("keeps the caps it started with, even if later runs pass bigger ones", async () => {
+    pages["/page"] = BAD_A;
+    const dir = await project();
+    expect((await loop(dir, ["--url", base, "--max-iterations", "1"])).code).toBe(2);
+    pages["/page"] = BAD_B;
+    const second = await loop(dir, ["--url", base, "--max-iterations", "9"]);
+    expect(second.code).toBe(4);
+    expect(second.out).toContain("STOPPED");
+    expect(second.out).toContain("maxIterations are used up");
+    expect((await readState(dir)).maxIterations).toBe(1);
+  }, 120_000);
+
+  it("stops when a fix attempt changed nothing", async () => {
+    pages["/page"] = BAD_A;
+    const dir = await project();
+    await loop(dir, ["--url", base]);
+    const second = await loop(dir, ["--url", base]);
+    expect(second.code).toBe(4);
+    expect(second.out).toContain("did not fix or change any blocking finding");
+  }, 120_000);
+
+  it("refuses a single-pass mode and says what to do", async () => {
+    const dir = await project();
+    const { code, err } = await loop(dir, ["--url", base, "--mode", "fast"]);
+    expect(code).toBe(1);
+    expect(err).toContain("nothing to loop");
+  });
+
+  it("treats an unreachable page as could-not-check: no fix attempt used, loop still open", async () => {
+    const dir = await project();
+    const first = await loop(dir, ["--url", "http://127.0.0.1:9"]);
+    expect(first.code).toBe(3);
+    expect(first.out).toContain("COULD NOT CHECK");
+    expect((await readState(dir)).rounds).toHaveLength(0);
+    expect((await readState(dir)).finished).toBeUndefined();
+    pages["/page"] = GOOD;
+    expect((await loop(dir, ["--url", base])).code).toBe(0);
+  }, 120_000);
+
+  describe("with --run", () => {
+    it("runs the command between checks with the fix list, until the page passes", async () => {
+      pages["/page"] = BAD_A;
+      const dir = await project();
+      const seen: { command: string; brief: string; round: string }[] = [];
+      const exec: Io["exec"] = async (command, env) => {
+        seen.push({ command, brief: await readFile(env["DQH_BRIEF"]!, "utf8"), round: env["DQH_ROUND"]! });
+        pages["/page"] = GOOD;
+        return 0;
+      };
+      const { code, out } = await loop(dir, ["--url", base, "--run", "my-agent"], { exec });
+      expect(code).toBe(0);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toMatchObject({ command: "my-agent", round: "1" });
+      expect(seen[0]!.brief).toContain("[contrast]");
+      expect(seen[0]!.brief).toContain("do not run it yourself");
+      expect(out).toContain("Result: PASS");
+    }, 120_000);
+
+    it("stops at once when the command changes nothing", async () => {
+      pages["/page"] = BAD_A;
+      const dir = await project();
+      let calls = 0;
+      const { code, out } = await loop(dir, ["--url", base, "--run", "x", "--max-iterations", "5"], { exec: async () => (calls++, 0) });
+      expect(code).toBe(4);
+      expect(calls).toBe(1);
+      expect(out).toContain("did not fix or change any blocking finding");
+    }, 120_000);
+
+    it("stops and says so when the command fails", async () => {
+      pages["/page"] = BAD_A;
+      const dir = await project();
+      const { code, out } = await loop(dir, ["--url", base, "--run", "x"], { exec: async () => 7 });
+      expect(code).toBe(4);
+      expect(out).toContain("the fix command failed (exit code 7)");
+      expect((await readState(dir)).finished.reason).toBe("agent-failed");
+    }, 120_000);
+
+    it("flags a pass that came from a new waiver instead of a fix", async () => {
+      pages["/page"] = BAD_A;
+      const dir = await project();
+      const exec: Io["exec"] = async () => {
+        await writeFile(
+          path.join(dir, "dqh.overrides.json"),
+          JSON.stringify({ overrides: [{ rule: "contrast", reason: "accepted for the legacy banner" }] }),
+        );
+        return 0;
+      };
+      const { code, out } = await loop(dir, ["--url", base, "--run", "x"], { exec });
+      expect(code).toBe(0);
+      expect(out).toContain("REVIEW: overrides changed");
+      expect(out).toContain("changed rules or waivers");
+    }, 120_000);
+  });
+
+  it("asks for ratings only on the last check, and they never change the result", async () => {
+    pages["/page"] = BAD_A;
+    const dir = await project();
+    let calls = 0;
+    const llm: LlmClient = {
+      complete: async () => {
+        calls++;
+        return JSON.stringify({
+          ratings: Object.fromEntries(["hierarchy", "consistency", "spacing", "clarity", "tone"].map((id) => [id, { score: 1, reason: "meh" }])),
+        });
+      },
+    };
+    const first = await loop(dir, ["--url", base, "--ratings"], { llm });
+    expect(first.code).toBe(2);
+    expect(calls).toBe(0);
+    expect(first.out).not.toContain("Ratings");
+
+    pages["/page"] = GOOD;
+    const second = await loop(dir, ["--url", base, "--ratings"], { llm });
+    expect(second.code).toBe(0);
+    expect(calls).toBeGreaterThan(0);
+    expect(second.out).toContain("advisory, never block");
+    expect((await readState(dir)).spentUsd).toBeGreaterThan(0);
+  }, 120_000);
+
+  describe("added code in the working tree", () => {
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd, stdio: "pipe" });
+
+    it("sees uncommitted edits and new untracked files, which a committed-only diff would miss", async () => {
+      const dir = await project();
+      git(dir, "init", "-q", "-b", "main");
+      await mkdir(path.join(dir, "src"));
+      await writeFile(path.join(dir, "src", "Page.tsx"), `export const Page = () => (\n  <div>\n    <button>Old</button>\n  </div>\n);\n`);
+      await writeFile(path.join(dir, ".gitignore"), ".dqh/\n");
+      git(dir, "add", "-A");
+      git(dir, "commit", "-q", "-m", "base");
+
+      await writeFile(path.join(dir, "src", "Page.tsx"), `export const Page = () => (\n  <div>\n    <button>Old</button>\n    <button>New</button>\n  </div>\n);\n`);
+      await writeFile(path.join(dir, "src", "Extra.tsx"), `export const Extra = () => <button>Hand built</button>;\n`);
+
+      const first = await loop(dir, ["--base", "main"]);
+      expect(first.code).toBe(2);
+      expect(first.out).toContain("src/Page.tsx:4");
+      expect(first.out).toContain("src/Extra.tsx");
+
+      await writeFile(path.join(dir, "src", "Page.tsx"), `export const Page = () => (\n  <div>\n    <button>Old</button>\n    <Button>New</Button>\n  </div>\n);\n`);
+      await writeFile(path.join(dir, "src", "Extra.tsx"), `export const Extra = () => <Button>Fine</Button>;\n`);
+      const second = await loop(dir, ["--base", "main"]);
+      expect(second.out).toContain("Result: PASS");
+      expect(second.code).toBe(0);
+    }, 120_000);
   });
 });

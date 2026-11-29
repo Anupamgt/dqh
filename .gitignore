@@ -5,3 +5,4 @@ dist/
 .env.*
 .dqp/cache/
 coverage/
+.dqh/

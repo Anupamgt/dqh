@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -6,6 +6,14 @@ import { Command, CommanderError } from "commander";
 import { MeasureError, measureScreens, type RatingShot } from "@dqh/measure";
 import {
   AnalyticsError,
+  advance,
+  fingerprint,
+  formatLoopBrief,
+  loadLoopState,
+  LOOP_STOP_TEXT,
+  newLoopState,
+  saveLoopState,
+  type LoopDecision,
   buildPriorityReport,
   designInfoFromReport,
   fetchGa4Stats,
@@ -65,6 +73,8 @@ export interface Io {
   fetchImpl?: typeof fetch;
   /** YYYY-MM-DD used to expire overrides (used by tests). */
   today?: string;
+  /** Replaces running the `--run` command of `dqh loop` (used by tests). Resolves to its exit code. */
+  exec?: (command: string, env: Record<string, string>, cwd: string) => Promise<number>;
 }
 
 interface InitFlags extends SettingFlags {
@@ -268,8 +278,31 @@ export async function run(argv: string[], io: Io): Promise<number> {
       .option("--browser <channel>", "msedge, chrome or chromium")
       .option("--json", "print JSON instead of text");
 
+  /**
+   * Added lines of the code under review. By default that is what was committed since `base`. In the loop an agent
+   * is editing, so uncommitted changes and new untracked files count too.
+   */
+  const readAdded = async (base: string, workingTree: boolean): Promise<Map<string, Set<number>>> => {
+    const git = async (args: string[]): Promise<string> =>
+      (await execFileAsync("git", args, { cwd: io.cwd, maxBuffer: 64 * 1024 * 1024 })).stdout;
+    const flagsOut = ["-U0", "-w", "--no-color", "--no-ext-diff"];
+    if (!workingTree) return parseAddedLines(await git(["diff", ...flagsOut, `${base}...HEAD`]));
+
+    const mergeBase = (await git(["merge-base", base, "HEAD"])).trim();
+    const added = parseAddedLines(await git(["diff", ...flagsOut, mergeBase]));
+    for (const file of (await git(["ls-files", "--others", "--exclude-standard"])).split(/\r?\n/).filter(Boolean)) {
+      try {
+        const lines = (await readFile(path.join(io.cwd, file), "utf8")).split(/\r?\n/).length;
+        added.set(file, new Set(Array.from({ length: lines }, (_, i) => i + 1)));
+      } catch {
+        // unreadable or removed since listing; nothing was added there
+      }
+    }
+    return added;
+  };
+
   /** Everything both `check` and `review` need: measure, diff, and keep track of what could not complete. */
-  const gather = async (flags: CheckFlags, captureForRating: boolean): Promise<Gathered> => {
+  const gather = async (flags: CheckFlags, captureForRating: boolean, workingTree = false): Promise<Gathered> => {
     const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home, flags: flagsToSettings(flags) });
     const ds = await loadDesignSystem(path.resolve(io.cwd, flags.designSystem));
     const url = flags.url ?? settings.previewUrl;
@@ -288,11 +321,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
 
     if (flags.base) {
       try {
-        const { stdout } = await execFileAsync("git", ["diff", "-U0", "-w", "--no-color", "--no-ext-diff", `${flags.base}...HEAD`], {
-          cwd: io.cwd,
-          maxBuffer: 64 * 1024 * 1024,
-        });
-        const added = parseAddedLines(stdout);
+        const added = await readAdded(flags.base, workingTree);
         const files = [];
         for (const file of added.keys()) {
           try {
@@ -332,12 +361,10 @@ export async function run(argv: string[], io: Io): Promise<number> {
     return { settings, ds, findings, measured, neutral, coverage, shots };
   };
 
-  /** Apply reviewed waivers, build the report and set the exit code. Ratings and cost never affect the status. */
-  const finish = async (
-    flags: CheckFlags,
-    g: Gathered,
-    extra: { ratings?: RatingSummary; ratingsNote?: string; cost?: { spentUsd: number; capUsd: number } } = {},
-  ): Promise<Report> => {
+  type Extra = { ratings?: RatingSummary; ratingsNote?: string; cost?: { spentUsd: number; capUsd: number } };
+
+  /** Apply reviewed waivers and build the report. Ratings and cost never affect the status. */
+  const assemble = async (flags: CheckFlags, g: Gathered, extra: Extra = {}): Promise<Report> => {
     const overrides = await loadOverrides(path.resolve(io.cwd, flags.overrides));
     const today = io.today ?? new Date().toISOString().slice(0, 10);
     const applied = applyOverrides(g.findings, overrides, today);
@@ -345,7 +372,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
       ...applied.expired.map((o) => `override for ${o.rule} expired on ${o.expires} and no longer applies`),
       ...applied.unused.map((o) => `override for ${o.rule} matched nothing (${o.reason}); consider removing it`),
     ];
-    const report = buildReport({
+    return buildReport({
       findings: applied.active,
       waived: applied.waived,
       notes,
@@ -354,10 +381,33 @@ export async function run(argv: string[], io: Io): Promise<number> {
       neutralReason: g.neutral.length ? g.neutral.join(" ") : undefined,
       ...extra,
     });
+  };
+
+  /** Build the report, write and print it, and set the exit code. */
+  const finish = async (flags: CheckFlags, g: Gathered, extra: Extra = {}): Promise<Report> => {
+    const report = await assemble(flags, g, extra);
     if (flags.out) await writeFile(path.resolve(io.cwd, flags.out), JSON.stringify(report, null, 2) + "\n", "utf8");
     io.out(flags.json ? JSON.stringify(report, null, 2) + "\n" : formatReport(report));
     exitCode = report.status === "fail" ? 1 : report.status === "neutral" ? EXIT_NEUTRAL : 0;
     return report;
+  };
+
+  /** Ask the model to rate the captured screens within `capUsd`. Always advisory; a problem here is a note, never a failure. */
+  const rate = async (g: Gathered, llm: LlmClient | undefined, capUsd: number): Promise<Extra> => {
+    if (!llm) return { ratingsNote: "Ratings skipped: no model available (set ANTHROPIC_API_KEY). The measured checks above are unaffected." };
+    if (g.shots.length === 0) return { ratingsNote: "Ratings skipped: no screens were captured (give --url, or the page could not be loaded)." };
+    if (capUsd <= 0) return { ratingsNote: "Ratings skipped: the cost cap is already used up." };
+    const meter = new CostMeter(llm, capUsd, g.settings.modelPrices);
+    const ratings = await rateScreens({
+      llm: meter,
+      model: g.settings.model,
+      shots: g.shots.map((s) => ({ screen: s.screen, viewport: s.viewport, image: { mediaType: s.mediaType, base64: s.base64 } })),
+      context: { name: g.ds.system.name, tone: g.ds.system.tone, rules: g.ds.rules },
+    });
+    const ratingsNote = ratings.skipped.length
+      ? `${ratings.skipped.length} screen view${ratings.skipped.length === 1 ? " was" : "s were"} not rated. Ratings are advisory and the result above does not depend on them.`
+      : undefined;
+    return { ratings, ratingsNote, cost: { spentUsd: meter.spentUsd, capUsd: meter.cap } };
   };
 
   addCheckFlags(program.command("check").description("Measure a preview build and added code against the design system (no model, no cost)")).action(
@@ -375,31 +425,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
       const apiKey = io.env["ANTHROPIC_API_KEY"];
       const llm: LlmClient | undefined = flags.ratings ? (io.llm ?? (apiKey ? new AnthropicClient({ apiKey }) : undefined)) : undefined;
       const g = await gather(flags, llm !== undefined);
-
-      let ratings: RatingSummary | undefined;
-      let ratingsNote: string | undefined;
-      let cost: { spentUsd: number; capUsd: number } | undefined;
-      if (!flags.ratings) {
-        ratingsNote = undefined;
-      } else if (!llm) {
-        ratingsNote = "Ratings skipped: no model available (set ANTHROPIC_API_KEY). The measured checks above are unaffected.";
-      } else if (g.shots.length === 0) {
-        ratingsNote = "Ratings skipped: no screens were captured (give --url, or the page could not be loaded).";
-      } else {
-        const meter = new CostMeter(llm, g.settings.costCapUsd, g.settings.modelPrices);
-        ratings = await rateScreens({
-          llm: meter,
-          model: g.settings.model,
-          shots: g.shots.map((s) => ({ screen: s.screen, viewport: s.viewport, image: { mediaType: s.mediaType, base64: s.base64 } })),
-          context: { name: g.ds.system.name, tone: g.ds.system.tone, rules: g.ds.rules },
-        });
-        cost = { spentUsd: meter.spentUsd, capUsd: meter.cap };
-        if (ratings.skipped.length) {
-          ratingsNote = `${ratings.skipped.length} screen view${ratings.skipped.length === 1 ? " was" : "s were"} not rated. Ratings are advisory and the result above does not depend on them.`;
-        }
-      }
-
-      const report = await finish(flags, g, { ratings, ratingsNote, cost });
+      const rated = flags.ratings ? await rate(g, llm, g.settings.costCapUsd) : {};
+      const report = await finish(flags, g, rated);
 
       if (flags.comment) {
         // Posting is best effort: failing to comment must never turn a pass into a block.
@@ -412,6 +439,108 @@ export async function run(argv: string[], io: Io): Promise<number> {
         } catch (error) {
           if (!(error instanceof GithubError)) throw error;
           io.err(`warning: could not post the PR comment: ${error.message}\n`);
+        }
+      }
+    });
+
+  interface LoopFlags extends CheckFlags {
+    ratings?: boolean;
+    run?: string;
+    restart?: boolean;
+    state: string;
+    briefFile: string;
+  }
+
+  addCheckFlags(
+    program
+      .command("loop")
+      .description("Self-check loop for a coding agent: measure, hand back a fix list, and stop at the iteration cap, on no progress, or when it passes"),
+  )
+    .option("--ratings", "rate the final check with a model (advisory; costs money, within the cost cap)")
+    .option("--run <command>", "command that makes the fixes (such as a coding agent); run between checks with DQH_BRIEF set to the fix list file")
+    .option("--restart", "discard saved loop progress and start again")
+    .option("--state <file>", "where loop progress is saved", ".dqh/loop.json")
+    .option("--brief-file <file>", "where the fix list is written for --run", ".dqh/brief.md")
+    .action(async (flags: LoopFlags) => {
+      const statePath = path.resolve(io.cwd, flags.state);
+      let state = flags.restart ? undefined : await loadLoopState(statePath);
+      if (state?.finished) {
+        throw new ConfigError(`${flags.state}: this loop already ended (${LOOP_STOP_TEXT[state.finished.reason]}); use --restart to start a new one`);
+      }
+      const targets = { overrides: path.resolve(io.cwd, flags.overrides), "design-system": path.resolve(io.cwd, flags.designSystem) };
+      if (!state) {
+        // The caps are fixed here, so flags passed on later runs cannot raise them.
+        const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home, flags: flagsToSettings(flags) });
+        if (settings.maxIterations < 1) {
+          throw new ConfigError(`maxIterations is ${settings.maxIterations} (mode ${settings.mode} is a single pass), so there is nothing to loop; use --max-iterations 1 or more, or --mode standard`);
+        }
+        state = newLoopState({ maxIterations: settings.maxIterations, costCapUsd: settings.costCapUsd, guard: await fingerprint(targets) });
+      }
+
+      const apiKey = io.env["ANTHROPIC_API_KEY"];
+      const llm: LlmClient | undefined = flags.ratings ? (io.llm ?? (apiKey ? new AnthropicClient({ apiKey }) : undefined)) : undefined;
+
+      /** One check. Ratings are only asked for on the last one, so the loop spends nothing while it is still fixing. */
+      const step = async (): Promise<{ report: Report; decision: LoopDecision }> => {
+        const g = await gather(flags, llm !== undefined, true);
+        let report = await assemble(flags, g);
+        const outcome = advance(state!, report, await fingerprint(targets));
+        state = outcome.state;
+        if ((outcome.decision.action === "done" || outcome.decision.action === "stop") && flags.ratings) {
+          const rated = await rate(g, llm, state.costCapUsd - state.spentUsd);
+          if (rated.cost) {
+            state = { ...state, spentUsd: state.spentUsd + rated.cost.spentUsd };
+            rated.cost = { spentUsd: state.spentUsd, capUsd: state.costCapUsd };
+          }
+          report = { ...report, ...rated };
+        }
+        await saveLoopState(statePath, state);
+        if (flags.out) await writeFile(path.resolve(io.cwd, flags.out), JSON.stringify(report, null, 2) + "\n", "utf8");
+        return { report, decision: outcome.decision };
+      };
+
+      const show = (report: Report, decision: LoopDecision, driven: boolean): void => {
+        io.out(
+          flags.json
+            ? JSON.stringify({ decision, spentUsd: state!.spentUsd, report }, null, 2) + "\n"
+            : formatLoopBrief(report, state!, decision, { driven }),
+        );
+      };
+      // 0 passed, 2 fix and run again, 3 could not check, 4 stopped with findings left.
+      const codeFor = (d: LoopDecision): number => ({ done: 0, continue: 2, retry: 3, stop: 4 })[d.action];
+
+      if (!flags.run) {
+        const { report, decision } = await step();
+        show(report, decision, false);
+        exitCode = codeFor(decision);
+        return;
+      }
+
+      const briefPath = path.resolve(io.cwd, flags.briefFile);
+      const exec =
+        io.exec ??
+        ((command: string, env: Record<string, string>, cwd: string) =>
+          new Promise<number>((resolve) => {
+            const child = spawn(command, { cwd, env: { ...io.env, ...env }, shell: true, stdio: "inherit" });
+            child.on("error", () => resolve(1));
+            child.on("exit", (code) => resolve(code ?? 1));
+          }));
+      for (;;) {
+        const { report, decision } = await step();
+        show(report, decision, true);
+        if (decision.action !== "continue") {
+          exitCode = codeFor(decision);
+          return;
+        }
+        await mkdir(path.dirname(briefPath), { recursive: true });
+        await writeFile(briefPath, formatLoopBrief(report, state!, decision, { driven: true }), "utf8");
+        const code = await exec(flags.run, { DQH_BRIEF: briefPath, DQH_ROUND: String(decision.round + 1) }, io.cwd);
+        if (code !== 0) {
+          state = { ...state!, finished: { reason: "agent-failed", round: decision.round } };
+          await saveLoopState(statePath, state);
+          io.out(`dqh loop: STOPPED, ${LOOP_STOP_TEXT["agent-failed"]} (exit code ${code}). ${decision.blocking} blocking finding${decision.blocking === 1 ? "" : "s"} remain. A person needs to look at this.\n`);
+          exitCode = 4;
+          return;
         }
       }
     });
