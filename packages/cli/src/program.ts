@@ -6,6 +6,14 @@ import { Command, CommanderError } from "commander";
 import { MeasureError, measureScreens, type RatingShot } from "@dqh/measure";
 import {
   AnalyticsError,
+  auditVariance,
+  compareToLabels,
+  DEFAULT_RUBRIC,
+  formatCalibration,
+  formatVariance,
+  loadReferenceSet,
+  type ReferenceItem,
+  type ScreenScore,
   advance,
   fingerprint,
   formatLoopBrief,
@@ -543,6 +551,148 @@ export async function run(argv: string[], io: Io): Promise<number> {
           return;
         }
       }
+    });
+
+  // ------------------------------------------------ trusting the ratings: capture-set, calibrate, audit
+
+  interface SetFlags extends SettingFlags {
+    set: string;
+    designSystem: string;
+    out?: string;
+    json?: boolean;
+  }
+
+  const needModel = (): LlmClient => {
+    const apiKey = io.env["ANTHROPIC_API_KEY"];
+    const llm = io.llm ?? (apiKey ? new AnthropicClient({ apiKey }) : undefined);
+    if (!llm) throw new ConfigError("this needs a model: set ANTHROPIC_API_KEY");
+    return llm;
+  };
+
+  /** Rate reference screenshots through the shared cost meter. Results are keyed by item id. */
+  const rateItems = async (meter: CostMeter, model: string, ds: DesignSystem, items: ReferenceItem[]) => {
+    const summary = await rateScreens({
+      llm: meter,
+      model,
+      shots: items.map((i) => ({ screen: i.screen, viewport: i.viewport, image: { mediaType: i.mediaType, base64: i.base64 } })),
+      context: { name: ds.system.name, tone: ds.system.tone, rules: ds.rules },
+    });
+    const idOf = new Map(items.map((i) => [`${i.screen}@${i.viewport}`, i.id]));
+    const rated = new Map<string, ScreenScore>();
+    const notRated = new Map<string, string>();
+    for (const s of summary.screens) rated.set(idOf.get(`${s.screen}@${s.viewport}`)!, s);
+    for (const s of summary.skipped) notRated.set(idOf.get(`${s.screen}@${s.viewport}`)!, s.reason);
+    return { summary, rated, notRated };
+  };
+
+  const addSetFlags = (command: Command): Command =>
+    addSettingFlags(command)
+      .option("--set <file>", "reference set: screenshots with your own ratings", "calibration/set.json")
+      .option("--design-system <dir>", "design-system directory (its tone and rules go to the model)", "design-system")
+      .option("--out <file>", "also write the result as JSON")
+      .option("--json", "print JSON instead of text");
+
+  addSettingFlags(program.command("capture-set").description("Capture screenshots of your screens as a reference set for you to rate by hand"))
+    .option("--url <url>", "preview build to capture (or set previewUrl)")
+    .option("--design-system <dir>", "design-system directory", "design-system")
+    .option("--dir <dir>", "where to write the screenshots and set.json", "calibration")
+    .option("--browser <channel>", "msedge, chrome or chromium")
+    .option("--force", "overwrite an existing set.json (your labels would be lost)")
+    .action(async (flags: SettingFlags & { url?: string; designSystem: string; dir: string; browser?: string; force?: boolean }) => {
+      const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home, flags: flagsToSettings(flags) });
+      const ds = await loadDesignSystem(path.resolve(io.cwd, flags.designSystem));
+      const url = flags.url ?? settings.previewUrl;
+      if (!url) throw new ConfigError("give --url (or set previewUrl)");
+      const dir = path.resolve(io.cwd, flags.dir);
+      const setFile = path.join(dir, "set.json");
+      if (!flags.force) {
+        try {
+          await readFile(setFile, "utf8");
+          throw new ConfigError(`${path.join(flags.dir, "set.json")}: already exists, and may hold your ratings (use --force to overwrite)`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      let result;
+      try {
+        result = await measureScreens({
+          baseUrl: url,
+          screens: ds.screens?.screens.length ? ds.screens.screens : [{ id: "page", route: "/" }],
+          viewports: settings.viewports,
+          thresholds: ds.system.thresholds,
+          channel: flags.browser ?? settings.browserChannel,
+          captureForRating: true,
+        });
+      } catch (error) {
+        if (error instanceof MeasureError) throw new ConfigError(`could not capture: ${error.message}`);
+        throw error;
+      }
+      if (result.shots.length === 0) throw new ConfigError("no screens were captured");
+      await mkdir(path.join(dir, "shots"), { recursive: true });
+      const items = [];
+      for (const shot of result.shots) {
+        const id = `${shot.screen}-${shot.viewport}`;
+        const image = `shots/${id}.jpg`;
+        await writeFile(path.join(dir, image), Buffer.from(shot.base64, "base64"));
+        items.push({ id, screen: shot.screen, viewport: shot.viewport, image, labels: {} });
+      }
+      await writeFile(setFile, JSON.stringify({ version: 1, items }, null, 2) + "\n", "utf8");
+      io.out(`Saved ${items.length} screenshots and ${path.join(flags.dir, "set.json")}.\n\n`);
+      io.out("Now rate each screenshot yourself, 1 to 5 per dimension, by filling in its \"labels\" (leave out any you cannot judge):\n");
+      for (const d of DEFAULT_RUBRIC) {
+        io.out(`  ${d.id}: ${d.question}\n    1 = ${d.anchors[1]}\n    3 = ${d.anchors[3]}\n    5 = ${d.anchors[5]}\n`);
+      }
+      io.out(`\nThen run \`dqh calibrate --set ${path.join(flags.dir, "set.json")}\` to see how closely the model agrees with you, and \`dqh audit\` to see how much its ratings move between runs. Ten or more screenshots give numbers worth reading.\n`);
+    });
+
+  addSetFlags(program.command("calibrate").description("Compare the model's ratings with your own on a reference set (costs model calls, within the cost cap)")).action(
+    async (flags: SetFlags) => {
+      const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home, flags: flagsToSettings(flags) });
+      const ds = await loadDesignSystem(path.resolve(io.cwd, flags.designSystem));
+      const items = await loadReferenceSet(path.resolve(io.cwd, flags.set));
+      const labelled = items.filter((i) => Object.keys(i.labels).length > 0);
+      if (labelled.length === 0) throw new ConfigError(`${flags.set}: no screenshot has your ratings yet; fill in "labels" for some of them`);
+      const meter = new CostMeter(needModel(), settings.costCapUsd, settings.modelPrices);
+      const { rated, notRated } = await rateItems(meter, settings.model, ds, labelled);
+      const result = compareToLabels({ model: settings.model, items, rated, notRated });
+      const cost = { spentUsd: meter.spentUsd, capUsd: meter.cap };
+      if (flags.out) await writeFile(path.resolve(io.cwd, flags.out), JSON.stringify({ result, cost }, null, 2) + "\n", "utf8");
+      io.out(flags.json ? JSON.stringify({ result, cost }, null, 2) + "\n" : `${formatCalibration(result)}\nModel cost: $${cost.spentUsd.toFixed(4)} of $${cost.capUsd.toFixed(2)} cap\n`);
+      if (result.itemsCompared === 0) exitCode = EXIT_NEUTRAL;
+    },
+  );
+
+  addSetFlags(program.command("audit").description("Rate the same screenshots several times and report how much the ratings move (costs model calls, within the cost cap)"))
+    .option("--runs <n>", "how many times to rate each screenshot (2 to 20)", "5")
+    .action(async (flags: SetFlags & { runs: string }) => {
+      const runs = Number(flags.runs);
+      if (!Number.isInteger(runs) || runs < 2 || runs > 20) throw new ConfigError("--runs must be a whole number from 2 to 20");
+      const { settings } = await loadSettings({ cwd: io.cwd, env: io.env, home: io.home, flags: flagsToSettings(flags) });
+      const ds = await loadDesignSystem(path.resolve(io.cwd, flags.designSystem));
+      const items = await loadReferenceSet(path.resolve(io.cwd, flags.set));
+      const meter = new CostMeter(needModel(), settings.costCapUsd, settings.modelPrices);
+
+      const done: ScreenScore[][] = [];
+      const notes: string[] = [];
+      for (let r = 1; r <= runs; r++) {
+        const { summary } = await rateItems(meter, settings.model, ds, items);
+        done.push(summary.screens);
+        if (summary.skipped.length) {
+          notes.push(`Run ${r}: ${summary.skipped.length} screenshot${summary.skipped.length === 1 ? "" : "s"} not rated (${summary.skipped[0]!.reason}). ${r < runs ? "Stopped here." : ""}`.trim());
+          break;
+        }
+      }
+      const result = auditVariance({ model: settings.model, runs: done });
+      const cost = { spentUsd: meter.spentUsd, capUsd: meter.cap };
+      if (flags.out) await writeFile(path.resolve(io.cwd, flags.out), JSON.stringify({ result, notes, cost }, null, 2) + "\n", "utf8");
+      if (flags.json) {
+        io.out(JSON.stringify({ result, notes, cost }, null, 2) + "\n");
+      } else {
+        io.out(result ? formatVariance(result) : "Not enough ratings to measure variance: it needs at least two runs that rated the same screenshot.\n");
+        for (const note of notes) io.out(`\nNote: ${note}\n`);
+        io.out(`\nModel cost: $${cost.spentUsd.toFixed(4)} of $${cost.capUsd.toFixed(2)} cap\n`);
+      }
+      if (!result) exitCode = EXIT_NEUTRAL;
     });
 
   program

@@ -2,7 +2,7 @@
 
 An open-source harness that keeps UI built with AI tools within a design standard **you** set. Licensed under MIT.
 
-> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`), M2 (`dqh check`: measured checks) M3 (`dqh review`: model ratings, overrides, cost cap, PR comment), M4 (`dqh analytics`: usage per screen, ranked beside design scores) and M5 (`dqh loop`: capped self-check loop for coding agents) are in place. Calibration tooling is not built yet.
+> Status: early. M0 (scaffold, settings, schemas, CLI), M1 (`dqh init`), M2 (`dqh check`: measured checks), M3 (`dqh review`: model ratings, overrides, cost cap, PR comment), M4 (`dqh analytics`: usage per screen, ranked beside design scores), M5 (`dqh loop`: capped self-check loop for coding agents) and M6 (`dqh capture-set`, `calibrate`, `audit`: how far to trust the ratings) are in place.
 
 ## Idea
 
@@ -93,6 +93,24 @@ dqh loop --url http://localhost:3000 --run 'my-agent --task-file "$DQH_BRIEF"'  
 - Add `.dqh/` to `.gitignore`.
 - `effort` is not used by the loop yet.
 
+## How far to trust the ratings (`dqh capture-set`, `calibrate`, `audit`)
+
+Ratings are a model's opinion and never block anything. These three commands tell you how much weight they deserve.
+
+```
+dqh capture-set --url http://localhost:3000     # screenshots of your screens + an empty calibration/set.json
+# rate each screenshot yourself, 1 to 5 per dimension, in set.json under "labels"
+dqh calibrate                                   # does the model agree with you?
+dqh audit --runs 5                              # does it agree with itself?
+```
+
+- **`capture-set`** saves a JPEG per screen and viewport and a `set.json` to fill in. It prints the rubric and its 1, 3 and 5 anchors so you rate by the same scale as the model. It refuses to overwrite a `set.json` that may hold your ratings unless you pass `--force`.
+- **`calibrate`** rates your labelled screenshots and compares per dimension: average miss in points, exact and within-one-point agreement, and whether the model leans generous or harsh. With five or more items labelled on every dimension it adds a rank correlation of totals. Screenshots you have not rated are skipped and cost nothing.
+- **`audit`** rates the same screenshots several times and reports, per dimension, the average spread and the worst swing between runs. A dimension is NOISY when one screenshot moved two points or more. Labels are not needed. If the cost cap ends it early, only screenshots rated in every run are used.
+- **Both spend model money** inside `costCapUsd`, and say how much they spent.
+- **Read the numbers carefully.** Under 10 labelled screenshots a calibration is marked directional. The cut-offs for close, stable and noisy are placeholders to tune, not standards. Agreeing with you means consistent with your taste, not right. Stable does not mean correct. Your own labels also vary from day to day, so re-rating a few later is worth doing.
+- The model, rubric and prompt are part of what you are measuring: rerun after changing any of them.
+
 ## Usage beside design (`dqh analytics`)
 
 Which screens lose people, and do they look worse? `dqh analytics` reads per-screen usage, ranks screens by users lost along your flows, and puts each screen's design score beside it.
@@ -133,7 +151,7 @@ The mode presets are placeholders to calibrate against real runs.
 
 ## Roadmap
 
-M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer, overrides, cost cap and PR comment (done), M4 analytics (done), M5 optional capped self-check loop (done), M6 calibration tooling. Web only for v1.
+M1 design-system setup and steering (done), M2 deterministic measurer (done), M3 scorer, overrides, cost cap and PR comment (done), M4 analytics (done), M5 optional capped self-check loop (done), M6 calibration and variance tooling (done). Web only for v1.
 
 ## Licence
 

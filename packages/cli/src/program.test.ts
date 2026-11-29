@@ -725,3 +725,141 @@ describe("dqh loop", () => {
     }, 120_000);
   });
 });
+
+describe("dqh capture-set, calibrate and audit", () => {
+  const DIMS = ["hierarchy", "consistency", "spacing", "clarity", "tone"];
+  const reply = (scores: Partial<Record<string, number>> = {}) =>
+    JSON.stringify({ ratings: Object.fromEntries(DIMS.map((id) => [id, { score: scores[id] ?? 3, reason: "r" }])) });
+
+  async function project(items: { id: string; screen: string; labels?: Record<string, number> }[]): Promise<string> {
+    const dir = await mkdtemp(path.join(tmpdir(), "dqh-cal-"));
+    await writeDesignSystem(path.join(dir, "design-system"), starterDesignSystem({ name: "T" }), { preview: false });
+    await mkdir(path.join(dir, "calibration", "shots"), { recursive: true });
+    for (const i of items) await writeFile(path.join(dir, "calibration", "shots", `${i.id}.jpg`), "fakejpeg");
+    await writeFile(
+      path.join(dir, "calibration", "set.json"),
+      JSON.stringify({ version: 1, items: items.map((i) => ({ id: i.id, screen: i.screen, viewport: "phone", image: `shots/${i.id}.jpg`, labels: i.labels })) }),
+    );
+    return dir;
+  }
+
+  async function cmd(dir: string, argv: string[], llm?: LlmClient) {
+    let out = "";
+    let err = "";
+    const code = await run(argv, { out: (t) => (out += t), err: (t) => (err += t), cwd: dir, env: {}, home: dir, llm });
+    return { code, out, err };
+  }
+
+  describe("calibrate", () => {
+    it("compares the model with your labels and reports cost; unlabelled items are left out", async () => {
+      const dir = await project([
+        { id: "a", screen: "home", labels: { hierarchy: 3, consistency: 3, spacing: 3, clarity: 3, tone: 3 } },
+        { id: "b", screen: "settings", labels: { hierarchy: 1 } },
+        { id: "c", screen: "other" },
+      ]);
+      let calls = 0;
+      const llm: LlmClient = { complete: async () => (calls++, reply()) };
+      const { code, out } = await cmd(dir, ["calibrate"], llm);
+      expect(code).toBe(0);
+      expect(calls).toBe(2); // the unlabelled screenshot costs nothing
+      expect(out).toContain("2 items compared");
+      expect(out).toContain("Directional only");
+      expect(out).toContain("Visual hierarchy: OFF");
+      expect(out).toContain("Spacing and alignment: CLOSE");
+      expect(out).toContain("Not compared: c: no founder labels yet");
+      expect(out).toMatch(/Model cost: \$0\.\d+ of \$1\.00 cap/);
+    });
+
+    it("says what is missing instead of guessing", async () => {
+      const unlabelled = await project([{ id: "a", screen: "home" }]);
+      const none = await cmd(unlabelled, ["calibrate"], { complete: async () => reply() });
+      expect(none.code).toBe(1);
+      expect(none.err).toContain("no screenshot has your ratings yet");
+
+      const labelled = await project([{ id: "a", screen: "home", labels: { hierarchy: 3 } }]);
+      const noKey = await cmd(labelled, ["calibrate"]);
+      expect(noKey.code).toBe(1);
+      expect(noKey.err).toContain("ANTHROPIC_API_KEY");
+
+      const noSet = await cmd(labelled, ["calibrate", "--set", "nope.json"], { complete: async () => reply() });
+      expect(noSet.code).toBe(1);
+      expect(noSet.err).toContain("capture-set");
+    });
+
+    it("never spends past the cost cap and reports what it could not compare", async () => {
+      const dir = await project([
+        { id: "a", screen: "home", labels: { hierarchy: 3 } },
+        { id: "b", screen: "settings", labels: { hierarchy: 3 } },
+      ]);
+      const { out } = await cmd(dir, ["calibrate", "--cost-cap", "0.001"], { complete: async () => reply() });
+      expect(out).toContain("1 item compared");
+      expect(out).toContain("Not compared: b: cost cap");
+    });
+  });
+
+  describe("audit", () => {
+    it("rates the same screenshot repeatedly and flags a noisy dimension", async () => {
+      const dir = await project([{ id: "a", screen: "home" }]);
+      const hierarchy = [2, 4, 2];
+      let n = 0;
+      const llm: LlmClient = { complete: async () => reply({ hierarchy: hierarchy[n++] }) };
+      const { code, out } = await cmd(dir, ["audit", "--runs", "3"], llm);
+      expect(code).toBe(0);
+      expect(n).toBe(3);
+      expect(out).toContain("rated 3 times");
+      expect(out).toContain("Visual hierarchy: NOISY");
+      expect(out).toContain("Fit with the intended tone: STABLE");
+    });
+
+    it("rejects a silly run count", async () => {
+      const dir = await project([{ id: "a", screen: "home" }]);
+      const { code, err } = await cmd(dir, ["audit", "--runs", "1"], { complete: async () => reply() });
+      expect(code).toBe(1);
+      expect(err).toContain("--runs");
+    });
+
+    it("stops at the cost cap and says there is not enough to measure", async () => {
+      const dir = await project([{ id: "a", screen: "home" }]);
+      const { code, out } = await cmd(dir, ["audit", "--runs", "4", "--cost-cap", "0.001"], { complete: async () => reply() });
+      expect(code).toBe(3);
+      expect(out).toContain("Not enough ratings to measure variance");
+      expect(out).toContain("Note: Run 2");
+    });
+  });
+
+  describe("capture-set", () => {
+    let server: Server;
+    let base: string;
+    beforeAll(async () => {
+      server = createServer((_req, res) =>
+        res
+          .writeHead(200, { "content-type": "text/html" })
+          .end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>T</title></head><body><main><h1>Hi</h1></main></body></html>`),
+      );
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+    afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    it("saves screenshots and an empty set to rate by hand, and will not overwrite your ratings", async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "dqh-cap-"));
+      await writeDesignSystem(path.join(dir, "design-system"), starterDesignSystem({ name: "T" }), { screens: { screens: [{ id: "home", route: "/" }] }, preview: false });
+      await writeFile(path.join(dir, "dqh.config.json"), JSON.stringify({ viewports: [{ name: "phone", width: 390, height: 844 }] }));
+
+      const first = await cmd(dir, ["capture-set", "--url", base]);
+      expect(first.code).toBe(0);
+      expect(first.out).toContain("Saved 1 screenshots");
+      expect(first.out).toContain("hierarchy:");
+      expect(first.out).toContain("1 = ");
+      const set = JSON.parse(await readFile(path.join(dir, "calibration", "set.json"), "utf8"));
+      expect(set.items[0]).toMatchObject({ id: "home-phone", image: "shots/home-phone.jpg", labels: {} });
+      const jpeg = await readFile(path.join(dir, "calibration", "shots", "home-phone.jpg"));
+      expect([jpeg[0], jpeg[1]]).toEqual([0xff, 0xd8]);
+
+      const again = await cmd(dir, ["capture-set", "--url", base]);
+      expect(again.code).toBe(1);
+      expect(again.err).toContain("may hold your ratings");
+      expect((await cmd(dir, ["capture-set", "--url", base, "--force"])).code).toBe(0);
+    }, 90_000);
+  });
+});
